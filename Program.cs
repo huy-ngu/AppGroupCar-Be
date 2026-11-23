@@ -284,6 +284,17 @@ namespace AppGroupCar
                 // Kích hoạt giao diện quản lý Job của Hangfire
                 app.UseHangfireDashboard("/hangfire"); // Truy cập http://localhost:port/hangfire để xem
 
+                // Đăng ký Recurring Job tự động quét giải phóng vé giữ chỗ hết hạn mỗi phút
+                using (var scope = app.Services.CreateScope())
+                {
+                    var recurringJobManager = scope.ServiceProvider.GetRequiredService<IRecurringJobManager>();
+                    recurringJobManager.AddOrUpdate<IBusBookingService>(
+                        "release-expired-bus-bookings",
+                        service => service.ReleaseExpiredBookingsAsync(),
+                        "*/1 * * * *"
+                    );
+                }
+
                 app.UseSerilogRequestLogging();
 
                 app.UseSwagger();

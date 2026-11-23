@@ -14,8 +14,7 @@ namespace AppGroupCar.DTO.RequestDTO.Bus.BookingRequest
         [Required]
         public Guid DropoffLocationId { get; set; }
 
-        [Required]
-        public BusBookingStatus Status { get; set; }
+        public BusBookingStatus Status { get; set; } = BusBookingStatus.Holding;
 
         [Required]
         [MinLength(1)]

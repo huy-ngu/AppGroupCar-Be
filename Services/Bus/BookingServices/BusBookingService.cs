@@ -108,8 +108,8 @@ namespace AppGroupCar.Services.Bus.BookingServices
                         PickupLocationId = dto.PickupLocationId,
                         DropoffLocationId = dto.DropoffLocationId,
                         TotalPrice = showtime.Price * seats.Count,
-                        Status = dto.Status,
-                        ExpireAt = null
+                        Status = BusBookingStatus.Holding,
+                        ExpireAt = now.AddMinutes(15)
                     };
 
                     _context.BusBookings.Add(created);
@@ -127,7 +127,7 @@ namespace AppGroupCar.Services.Bus.BookingServices
                         });
 
                         var oldStatus = seat.Status;
-                        seat.Status = SeatStatus.Booked;
+                        seat.Status = SeatStatus.Holding;
                         seat.LastUpdatedAt = now;
 
                         _context.SeatStatusHistories.Add(new SeatStatusHistory
@@ -136,8 +136,8 @@ namespace AppGroupCar.Services.Bus.BookingServices
                             HistoryId = Guid.NewGuid(),
                             SeatId = seat.SeatId,
                             OldStatus = oldStatus,
-                            NewStatus = SeatStatus.Booked,
-                            Reason = "BOOKING",
+                            NewStatus = SeatStatus.Holding,
+                            Reason = "HOLD_RESERVATION",
                             ChangedBy = userId,
                             ChangedAt = now
                         });
@@ -145,6 +145,11 @@ namespace AppGroupCar.Services.Bus.BookingServices
 
                     await _context.SaveChangesAsync();
                     await transaction.CommitAsync();
+                }
+                catch (DbUpdateException)
+                {
+                    await transaction.RollbackAsync();
+                    throw new AppException(409, "Một hoặc nhiều ghế đã được người khác giữ hoặc đặt trước. Vui lòng chọn ghế khác.");
                 }
                 catch
                 {
@@ -293,6 +298,218 @@ namespace AppGroupCar.Services.Bus.BookingServices
                 Seats = _mapper.Map<List<BusBookingSeatResponseDto>>(booking.Seats),
                 Showtime = showtimeDetail
             };
+        }
+
+        public async Task<BusBookingResponseDto> CancelBookingAsync(Guid bookingId, Guid userId)
+        {
+            if (bookingId == Guid.Empty)
+                throw new AppException(400, "Invalid booking id");
+
+            if (userId == Guid.Empty)
+                throw new AppException(401, "Invalid user");
+
+            var booking = await _context.BusBookings
+                .Include(x => x.Seats)
+                .FirstOrDefaultAsync(x => x.Id == bookingId && x.DeleteAt == null);
+
+            if (booking == null)
+                throw new AppException(404, "Booking not found");
+
+            if (booking.UserId != userId)
+            {
+                var isAdmin = await (from ur in _context.UserRoles
+                                     join r in _context.Roles on ur.RoleId equals r.Id
+                                     where ur.UserId == userId && (r.Name == "Admin" || r.Name == "ADMIN_COMPANY")
+                                     select ur).AnyAsync();
+                if (!isAdmin)
+                    throw new AppException(403, "Bạn không có quyền hủy đơn đặt vé này");
+            }
+
+            if (booking.Status != BusBookingStatus.Holding)
+            {
+                throw new AppException(400, "Chỉ có thể hủy đơn đặt vé đang ở trạng thái giữ chỗ");
+            }
+
+            var now = DateTime.UtcNow;
+            booking.Status = BusBookingStatus.Cancelled;
+            booking.LastUpdateAt = now;
+
+            var seatIds = booking.Seats.Select(s => s.SeatId).ToList();
+            foreach (var bookingSeat in booking.Seats)
+            {
+                bookingSeat.DeleteAt = now;
+                bookingSeat.LastUpdateAt = now;
+            }
+
+            var seats = await _context.Seats
+                .Where(s => seatIds.Contains(s.SeatId) && s.DeleteAt == null)
+                .ToListAsync();
+
+            foreach (var seat in seats)
+            {
+                var oldStatus = seat.Status;
+                seat.Status = SeatStatus.Available;
+                seat.LastUpdatedAt = now;
+
+                _context.SeatStatusHistories.Add(new SeatStatusHistory
+                {
+                    Id = Guid.NewGuid(),
+                    HistoryId = Guid.NewGuid(),
+                    SeatId = seat.SeatId,
+                    OldStatus = oldStatus,
+                    NewStatus = SeatStatus.Available,
+                    Reason = "USER_CANCELLED",
+                    ChangedBy = userId,
+                    ChangedAt = now
+                });
+            }
+
+            await _context.SaveChangesAsync();
+
+            var result = await _context.BusBookings
+                .Where(x => x.Id == bookingId && x.DeleteAt == null)
+                .Include(x => x.Seats)
+                .Include(x => x.Showtime)
+                    .ThenInclude(s => s.Route)
+                        .ThenInclude(r => r.RoutePoints)
+                            .ThenInclude(rp => rp.Location)
+                .FirstOrDefaultAsync();
+
+            return _mapper.Map<BusBookingResponseDto>(result);
+        }
+
+        public async Task<BusBookingResponseDto> ConfirmPaymentAsync(Guid bookingId, Guid userId, ConfirmBusBookingPaymentRequest dto)
+        {
+            if (bookingId == Guid.Empty)
+                throw new AppException(400, "Invalid booking id");
+
+            if (userId == Guid.Empty)
+                throw new AppException(401, "Invalid user");
+
+            if (dto == null || (dto.Status != BusBookingStatus.Paid && dto.Status != BusBookingStatus.Cash))
+            {
+                throw new AppException(400, "Invalid payment status");
+            }
+
+            var booking = await _context.BusBookings
+                .Include(x => x.Seats)
+                .FirstOrDefaultAsync(x => x.Id == bookingId && x.DeleteAt == null);
+
+            if (booking == null)
+                throw new AppException(404, "Booking not found");
+
+            if (booking.UserId != userId)
+            {
+                var isAdmin = await (from ur in _context.UserRoles
+                                     join r in _context.Roles on ur.RoleId equals r.Id
+                                     where ur.UserId == userId && (r.Name == "Admin" || r.Name == "ADMIN_COMPANY")
+                                     select ur).AnyAsync();
+                if (!isAdmin)
+                    throw new AppException(403, "Bạn không có quyền xác nhận đơn đặt vé này");
+            }
+
+            if (booking.Status != BusBookingStatus.Holding)
+            {
+                throw new AppException(400, "Chỉ có thể xác nhận thanh toán cho đơn đặt vé đang ở trạng thái giữ chỗ");
+            }
+
+            var now = DateTime.UtcNow;
+            if (booking.ExpireAt.HasValue && booking.ExpireAt.Value < now)
+            {
+                throw new AppException(400, "Thời gian giữ chỗ đã hết hạn. Vui lòng đặt lại.");
+            }
+
+            booking.Status = dto.Status;
+            booking.ExpireAt = null;
+            booking.LastUpdateAt = now;
+
+            var seatIds = booking.Seats.Select(s => s.SeatId).ToList();
+            var seats = await _context.Seats
+                .Where(s => seatIds.Contains(s.SeatId) && s.DeleteAt == null)
+                .ToListAsync();
+
+            foreach (var seat in seats)
+            {
+                var oldStatus = seat.Status;
+                seat.Status = SeatStatus.Booked;
+                seat.LastUpdatedAt = now;
+
+                _context.SeatStatusHistories.Add(new SeatStatusHistory
+                {
+                    Id = Guid.NewGuid(),
+                    HistoryId = Guid.NewGuid(),
+                    SeatId = seat.SeatId,
+                    OldStatus = oldStatus,
+                    NewStatus = SeatStatus.Booked,
+                    Reason = "PAYMENT_CONFIRMED",
+                    ChangedBy = userId,
+                    ChangedAt = now
+                });
+            }
+
+            await _context.SaveChangesAsync();
+
+            var result = await _context.BusBookings
+                .Where(x => x.Id == bookingId && x.DeleteAt == null)
+                .Include(x => x.Seats)
+                .Include(x => x.Showtime)
+                    .ThenInclude(s => s.Route)
+                        .ThenInclude(r => r.RoutePoints)
+                            .ThenInclude(rp => rp.Location)
+                .FirstOrDefaultAsync();
+
+            return _mapper.Map<BusBookingResponseDto>(result);
+        }
+
+        public async Task<int> ReleaseExpiredBookingsAsync()
+        {
+            var now = DateTime.UtcNow;
+            var expiredBookings = await _context.BusBookings
+                .Where(x => x.Status == BusBookingStatus.Holding && x.ExpireAt != null && x.ExpireAt <= now && x.DeleteAt == null)
+                .Include(x => x.Seats)
+                .ToListAsync();
+
+            if (expiredBookings.Count == 0)
+                return 0;
+
+            var allSeatIds = expiredBookings.SelectMany(b => b.Seats).Select(s => s.SeatId).Distinct().ToList();
+            var seats = await _context.Seats
+                .Where(s => allSeatIds.Contains(s.SeatId) && s.DeleteAt == null)
+                .ToDictionaryAsync(s => s.SeatId);
+
+            foreach (var booking in expiredBookings)
+            {
+                booking.Status = BusBookingStatus.Expired;
+                booking.LastUpdateAt = now;
+
+                foreach (var bookingSeat in booking.Seats)
+                {
+                    bookingSeat.DeleteAt = now;
+                    bookingSeat.LastUpdateAt = now;
+
+                    if (seats.TryGetValue(bookingSeat.SeatId, out var seat))
+                    {
+                        var oldStatus = seat.Status;
+                        seat.Status = SeatStatus.Available;
+                        seat.LastUpdatedAt = now;
+
+                        _context.SeatStatusHistories.Add(new SeatStatusHistory
+                        {
+                            Id = Guid.NewGuid(),
+                            HistoryId = Guid.NewGuid(),
+                            SeatId = seat.SeatId,
+                            OldStatus = oldStatus,
+                            NewStatus = SeatStatus.Available,
+                            Reason = "EXPIRED",
+                            ChangedBy = booking.UserId,
+                            ChangedAt = now
+                        });
+                    }
+                }
+            }
+
+            await _context.SaveChangesAsync();
+            return expiredBookings.Count;
         }
 
         private static List<string> NormalizeSeatNumbers(IEnumerable<string>? seatNumbers)

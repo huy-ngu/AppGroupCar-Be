@@ -62,5 +62,21 @@ namespace AppGroupCar.Controllers.Bus
             var result = await _service.GetDetailAsync(id, userId);
             return Ok(new ApiResponse<BusBookingDetailResponseDto> { Data = result });
         }
+
+        [HttpPost("{id:guid}/cancel")]
+        public async Task<IActionResult> CancelBooking(Guid id)
+        {
+            var userId = GetUserId();
+            var result = await _service.CancelBookingAsync(id, userId);
+            return Ok(new ApiResponse<BusBookingResponseDto> { Message = "Đã hủy giữ chỗ thành công", Data = result });
+        }
+
+        [HttpPost("{id:guid}/confirm-payment")]
+        public async Task<IActionResult> ConfirmPayment(Guid id, [FromBody] ConfirmBusBookingPaymentRequest dto)
+        {
+            var userId = GetUserId();
+            var result = await _service.ConfirmPaymentAsync(id, userId, dto);
+            return Ok(new ApiResponse<BusBookingResponseDto> { Message = "Xác nhận đặt vé thành công", Data = result });
+        }
     }
 }

@@ -1,4 +1,4 @@
-﻿using AppGroupCar.Entities.Base;
+using AppGroupCar.Entities.Base;
 using System.ComponentModel.DataAnnotations;
 
 namespace AppGroupCar.Entities.Bus
@@ -35,5 +35,6 @@ public enum SeatStatus
 {
     Available = 0,
     Booked = 1,
-    Disabled = 2
+    Disabled = 2,
+    Holding = 3
 }

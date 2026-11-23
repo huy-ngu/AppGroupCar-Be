@@ -1,4 +1,4 @@
-﻿using System.ComponentModel.DataAnnotations.Schema;
+using System.ComponentModel.DataAnnotations.Schema;
 using System.ComponentModel.DataAnnotations;
 using AppGroupCar.Entities;
 using AppGroupCar.Entities.Base;
@@ -51,6 +51,7 @@ namespace AppGroupCar.Entities.Bus
 
     public enum BusBookingStatus
     {
+        Holding = 0,
         Cash = 1,
         Paid = 2,
         Cancelled = 3,
