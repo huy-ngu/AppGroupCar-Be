@@ -4,6 +4,7 @@ using AppGroupCar.Data;
 using AppGroupCar.Entities;
 using AppGroupCar.Entities.Identity;
 using AppGroupCar.Helpers;
+using AppGroupCar.Hubs;
 using AppGroupCar.Middleware;
 using AppGroupCar.Repositories.Auth.RefreshTokensRepo;
 using AppGroupCar.Repositories.Auth.UserRepo;
@@ -75,10 +76,20 @@ namespace AppGroupCar
                 {
                     options.AddPolicy("AllowAll", policy =>
                     {
-                        policy.AllowAnyOrigin()
+                        policy.SetIsOriginAllowed(origin => true)
                               .AllowAnyHeader()
-                              .AllowAnyMethod();
+                              .AllowAnyMethod()
+                              .AllowCredentials();
                     });
+                });
+
+                // SignalR
+                builder.Services.AddSignalR(options =>
+                {
+                    options.KeepAliveInterval = TimeSpan.FromSeconds(15);
+                    options.ClientTimeoutInterval = TimeSpan.FromSeconds(30);
+                    options.HandshakeTimeout = TimeSpan.FromSeconds(15);
+                    options.EnableDetailedErrors = true;
                 });
 
                 // thêm log
@@ -180,6 +191,20 @@ namespace AppGroupCar
                         ValidAudience = jwtSettings["Audience"],
                         IssuerSigningKey = new SymmetricSecurityKey(key),
                         RoleClaimType = "Roles"
+                    };
+
+                    options.Events = new JwtBearerEvents
+                    {
+                        OnMessageReceived = context =>
+                        {
+                            var accessToken = context.Request.Query["access_token"];
+                            var path = context.HttpContext.Request.Path;
+                            if (!string.IsNullOrEmpty(accessToken) && path.StartsWithSegments("/hubs"))
+                            {
+                                context.Token = accessToken;
+                            }
+                            return Task.CompletedTask;
+                        }
                     };
                 })
                 .AddGoogle(options =>
@@ -313,6 +338,7 @@ namespace AppGroupCar
 
 
                 app.MapControllers();
+                app.MapHub<SeatHub>("/hubs/seat");
 
                 app.Run();
 

@@ -2,12 +2,16 @@ using AppGroupCar.Data;
 using AppGroupCar.DTO.RequestDTO.Bus.BookingRequest;
 using AppGroupCar.DTO.ResponseDTO.Bus.BookingResponse;
 using AppGroupCar.DTO.ResponseDTO.Bus.RouteResponse;
+using AppGroupCar.DTO.ResponseDTO.Bus.SeatResponse;
 using AppGroupCar.DTO.ResponseDTO.Bus.ShowtimeResponse;
 using AppGroupCar.Entities;
 using AppGroupCar.Entities.Bus;
 using AppGroupCar.Exceptions;
+using AppGroupCar.Hubs;
 using AutoMapper;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace AppGroupCar.Services.Bus.BookingServices
 {
@@ -15,13 +19,19 @@ namespace AppGroupCar.Services.Bus.BookingServices
     {
         private readonly ApplicationDbContext _context;
         private readonly IMapper _mapper;
+        private readonly IHubContext<SeatHub> _seatHub;
+        private readonly ILogger<BusBookingService> _logger;
 
         public BusBookingService(
             ApplicationDbContext context,
-            IMapper mapper)
+            IMapper mapper,
+            IHubContext<SeatHub> seatHub,
+            ILogger<BusBookingService> logger)
         {
             _context = context;
             _mapper = mapper;
+            _seatHub = seatHub;
+            _logger = logger;
         }
 
         public async Task<BusBookingResponseDto> CreateAsync(Guid userId, CreateBusBookingRequest dto)
@@ -160,6 +170,8 @@ namespace AppGroupCar.Services.Bus.BookingServices
 
             if (created == null)
                 throw new AppException(500, "Booking creation failed");
+
+            await BroadcastSeatStatusAsync(dto.ShowtimeId, seatNumbers, "Holding");
 
             return await GetByIdAsync(created.Id, userId);
         }
@@ -375,6 +387,9 @@ namespace AppGroupCar.Services.Bus.BookingServices
                             .ThenInclude(rp => rp.Location)
                 .FirstOrDefaultAsync();
 
+            var seatNumbers = seats.Select(s => s.SeatNumber).ToList();
+            await BroadcastSeatStatusAsync(result!.ShowtimeId, seatNumbers, "Available");
+
             return _mapper.Map<BusBookingResponseDto>(result);
         }
 
@@ -458,6 +473,9 @@ namespace AppGroupCar.Services.Bus.BookingServices
                             .ThenInclude(rp => rp.Location)
                 .FirstOrDefaultAsync();
 
+            var seatNumbers = seats.Select(s => s.SeatNumber).ToList();
+            await BroadcastSeatStatusAsync(result!.ShowtimeId, seatNumbers, "Booked");
+
             return _mapper.Map<BusBookingResponseDto>(result);
         }
 
@@ -509,7 +527,37 @@ namespace AppGroupCar.Services.Bus.BookingServices
             }
 
             await _context.SaveChangesAsync();
+
+            foreach (var booking in expiredBookings)
+            {
+                var seatNumbers = booking.Seats.Select(s => s.SeatNumber).ToList();
+                await BroadcastSeatStatusAsync(booking.ShowtimeId, seatNumbers, "Available");
+            }
+
             return expiredBookings.Count;
+        }
+
+        private async Task BroadcastSeatStatusAsync(Guid showtimeId, IEnumerable<string> seatNumbers, string status)
+        {
+            try
+            {
+                var seatList = seatNumbers.ToList();
+                if (seatList.Count == 0) return;
+
+                var payload = new SeatStatusChangedEvent
+                {
+                    ShowtimeId = showtimeId,
+                    SeatNumbers = seatList,
+                    Status = status,
+                    Timestamp = DateTime.UtcNow
+                };
+
+                await _seatHub.Clients.Group($"showtime-{showtimeId}").SendAsync("SeatStatusChanged", payload);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error broadcasting seat status changed event for showtime {ShowtimeId}", showtimeId);
+            }
         }
 
         private static List<string> NormalizeSeatNumbers(IEnumerable<string>? seatNumbers)

@@ -1,11 +1,15 @@
 using AppGroupCar.Data;
 using AppGroupCar.DTO.RequestDTO.Bus.SeatStatusHistoryRequest;
 using AppGroupCar.DTO.ResponseDTO.Bus.CheckInResponse;
+using AppGroupCar.DTO.ResponseDTO.Bus.SeatResponse;
 using AppGroupCar.DTO.ResponseDTO.Bus.SeatStatusHistoryResponse;
 using AppGroupCar.Entities.Bus;
 using AppGroupCar.Exceptions;
+using AppGroupCar.Hubs;
 using AutoMapper;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging;
 
 namespace AppGroupCar.Services.Bus.SeatStatusHistoryServices
 {
@@ -13,13 +17,19 @@ namespace AppGroupCar.Services.Bus.SeatStatusHistoryServices
     {
         private readonly ApplicationDbContext _context;
         private readonly IMapper _mapper;
+        private readonly IHubContext<SeatHub> _seatHub;
+        private readonly ILogger<SeatStatusHistoryService> _logger;
 
         public SeatStatusHistoryService(
             ApplicationDbContext context,
-            IMapper mapper)
+            IMapper mapper,
+            IHubContext<SeatHub> seatHub,
+            ILogger<SeatStatusHistoryService> logger)
         {
             _context = context;
             _mapper = mapper;
+            _seatHub = seatHub;
+            _logger = logger;
         }
 
         public async Task<List<SeatStatusHistoryResponseDto>> ChangeStatusAsync(
@@ -81,7 +91,32 @@ namespace AppGroupCar.Services.Bus.SeatStatusHistoryServices
             _context.SeatStatusHistories.AddRange(histories);
             await _context.SaveChangesAsync();
 
+            await BroadcastSeatStatusAsync(dto.ShowtimeId, seatNumbers, dto.NewStatus.ToString());
+
             return _mapper.Map<List<SeatStatusHistoryResponseDto>>(histories);
+        }
+
+        private async Task BroadcastSeatStatusAsync(Guid showtimeId, IEnumerable<string> seatNumbers, string status)
+        {
+            try
+            {
+                var seatList = seatNumbers.ToList();
+                if (seatList.Count == 0) return;
+
+                var payload = new SeatStatusChangedEvent
+                {
+                    ShowtimeId = showtimeId,
+                    SeatNumbers = seatList,
+                    Status = status,
+                    Timestamp = DateTime.UtcNow
+                };
+
+                await _seatHub.Clients.Group($"showtime-{showtimeId}").SendAsync("SeatStatusChanged", payload);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error broadcasting seat status changed event for showtime {ShowtimeId}", showtimeId);
+            }
         }
 
         public async Task<List<SeatStatusHistoryResponseDto>> GetBySeatAsync(Guid seatId)
