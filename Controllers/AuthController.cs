@@ -4,6 +4,7 @@ using AppGroupCar.Entities;
 using AppGroupCar.Helpers;
 using AppGroupCar.Services.Auth.AuthServices;
 using AppGroupCar.Services.Auth.EmailServices;
+using AppGroupCar.Services.Common.CacheServices;
 using CloudinaryDotNet.Actions;
 using Google.Apis.Auth;
 using Hangfire;
@@ -12,7 +13,6 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.Identity.Data;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.WebUtilities;
-using Microsoft.Extensions.Caching.Memory;
 using System.Security.Claims;
 using System.Text;
 using System.Threading.Tasks;
@@ -26,13 +26,13 @@ namespace AppGroupCar.Controllers
         private readonly IAuthService _authService;
         private readonly IBackgroundJobClient _backgroundJobs;
         private readonly UserManager<ApplicationUser> _userManager;
-        private IMemoryCache _cache;
+        private readonly ICacheService _cache;
 
         public AuthController(
             IAuthService authService,
             IBackgroundJobClient backgroundJobs,
             UserManager<ApplicationUser> userManager,
-            IMemoryCache cache
+            ICacheService cache
         )
         {
             _authService = authService;
@@ -106,7 +106,7 @@ namespace AppGroupCar.Controllers
             }
 
             var (shouldSendEmail, otp) =
-                await _userManager.ProcessResetOtpWithCacheAsync(
+                await _userManager.ProcessResetOtpWithRedisAsync(
                     email,
                     _cache);
 
@@ -146,9 +146,10 @@ namespace AppGroupCar.Controllers
                 });
             }
 
-            string otpKey = $"ResetPassOtp_{request.Email}";
+            string otpKey = $"auth:otp:{request.Email.Trim().ToLower()}";
+            var cachedOtp = await _cache.GetAsync<string>(otpKey);
 
-            if (!_cache.TryGetValue(otpKey, out string? cachedOtp))
+            if (string.IsNullOrEmpty(cachedOtp))
             {
                 return BadRequest(new ApiResponse<string>
                 {
@@ -180,7 +181,7 @@ namespace AppGroupCar.Controllers
             }
 
             // OTP chỉ dùng 1 lần
-            _cache.Remove(otpKey);
+            await _cache.RemoveAsync(otpKey);
 
             return Ok(new ApiResponse<string>
             {

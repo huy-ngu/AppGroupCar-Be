@@ -52,6 +52,8 @@ using AppGroupCar.Services.Reviews;
 using AppGroupCar.Services.RouteRules;
 using AppGroupCar.Services.Statistics.AdminSystemStatistics;
 using AppGroupCar.Services.Statistics.AdminCompanyStatistics;
+using AppGroupCar.Services.Common.CacheServices;
+using StackExchange.Redis;
 
 namespace AppGroupCar
 {
@@ -100,6 +102,12 @@ namespace AppGroupCar
 
                 // Add services to the container.
                 builder.Services.AddMemoryCache();
+
+                // Redis & CacheService
+                var redisConn = builder.Configuration.GetConnectionString("Redis") ?? "localhost:6379,password=GroupCar@Redis2026,abortConnect=false";
+                builder.Services.AddSingleton<IConnectionMultiplexer>(sp => ConnectionMultiplexer.Connect(redisConn));
+                builder.Services.AddSingleton<ICacheService, CacheService>();
+
                 builder.Services.AddControllers();
                 builder.Services.AddEndpointsApiExplorer();
                 builder.Services.AddSwaggerGen(c =>

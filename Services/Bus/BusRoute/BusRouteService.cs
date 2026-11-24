@@ -5,6 +5,7 @@ using AppGroupCar.DTO.RequestDTO.Bus.RouteRequest;
 using AppGroupCar.DTO.ResponseDTO.Bus.RouteResponse;
 using AppGroupCar.Entities.Bus;
 using AppGroupCar.Exceptions;
+using AppGroupCar.Services.Common.CacheServices;
 using AppGroupCar.Services.RouteRules;
 using AutoMapper;
 using AutoMapper.QueryableExtensions;
@@ -17,15 +18,18 @@ namespace AppGroupCar.Services.Bus.BusRoute
         private readonly ApplicationDbContext _context;
         private readonly IMapper _mapper;
         private readonly IRouteValidationService _routeValidationService;
+        private readonly ICacheService _cache;
 
         public BusRouteService(
             ApplicationDbContext context,
             IMapper mapper,
-            IRouteValidationService routeValidationService)
+            IRouteValidationService routeValidationService,
+            ICacheService cache)
         {
             _context = context;
             _mapper = mapper;
             _routeValidationService = routeValidationService;
+            _cache = cache;
         }
 
         public async Task<BusRouteResponse> CreateAsync(
@@ -57,33 +61,43 @@ namespace AppGroupCar.Services.Bus.BusRoute
             _context.BusRoutes.Add(route);
             await _context.SaveChangesAsync();
 
+            await _cache.RemoveAsync($"bus:routes:company:{companyId}");
+
             return await GetByIdAsync(route.Id, companyId)
                 ?? throw new AppException(404, "Route not found");
         }
 
         public async Task<List<BusRouteResponse>> GetByCompanyAsync(Guid companyId)
         {
-            var routes = await _context.BusRoutes
-                .Where(x => x.CompanyId == companyId && x.DeleteAt == null)
-                .Include(x => x.RoutePoints.Where(p => p.DeleteAt == null))
-                    .ThenInclude(x => x.Location)
-                .OrderBy(x => x.Name)
-                .ToListAsync();
+            string cacheKey = $"bus:routes:company:{companyId}";
+            return await _cache.GetOrSetAsync(cacheKey, async () =>
+            {
+                var routes = await _context.BusRoutes
+                    .Where(x => x.CompanyId == companyId && x.DeleteAt == null)
+                    .Include(x => x.RoutePoints.Where(p => p.DeleteAt == null))
+                        .ThenInclude(x => x.Location)
+                    .OrderBy(x => x.Name)
+                    .ToListAsync();
 
-            return _mapper.Map<List<BusRouteResponse>>(routes);
+                return _mapper.Map<List<BusRouteResponse>>(routes);
+            }, TimeSpan.FromMinutes(30));
         }
 
         public async Task<BusRouteResponse?> GetByIdAsync(Guid id, Guid companyId)
         {
-            var route = await _context.BusRoutes
-                .Where(x => x.Id == id && x.CompanyId == companyId && x.DeleteAt == null)
-                .Include(x => x.RoutePoints.Where(p => p.DeleteAt == null))
-                    .ThenInclude(x => x.Location)
-                .FirstOrDefaultAsync();
+            string cacheKey = $"bus:route:{id}:company:{companyId}";
+            return await _cache.GetOrSetAsync(cacheKey, async () =>
+            {
+                var route = await _context.BusRoutes
+                    .Where(x => x.Id == id && x.CompanyId == companyId && x.DeleteAt == null)
+                    .Include(x => x.RoutePoints.Where(p => p.DeleteAt == null))
+                        .ThenInclude(x => x.Location)
+                    .FirstOrDefaultAsync();
 
-            return route == null
-                ? null
-                : _mapper.Map<BusRouteResponse>(route);
+                return route == null
+                    ? null
+                    : _mapper.Map<BusRouteResponse>(route);
+            }, TimeSpan.FromMinutes(30));
         }
         public async Task<BusRouteResponse?> GetByIdAsync(Guid id)
         {
@@ -160,6 +174,9 @@ namespace AppGroupCar.Services.Bus.BusRoute
 
             await _context.SaveChangesAsync();
 
+            await _cache.RemoveAsync($"bus:routes:company:{companyId}");
+            await _cache.RemoveAsync($"bus:route:{id}:company:{companyId}");
+
             return await GetByIdAsync(route.Id, companyId)
                 ?? throw new AppException(404, "Route not found");
         }
@@ -189,6 +206,9 @@ namespace AppGroupCar.Services.Bus.BusRoute
             }
 
             await _context.SaveChangesAsync();
+
+            await _cache.RemoveAsync($"bus:routes:company:{companyId}");
+            await _cache.RemoveAsync($"bus:route:{id}:company:{companyId}");
         }
 
         public async Task<bool> ExistsForCompanyAsync(Guid routeId, Guid companyId)
