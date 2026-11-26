@@ -1,6 +1,7 @@
 using AppGroupCar.Data;
 using AppGroupCar.DTO.ResponseDTO.Bus.SeatResponse;
 using AppGroupCar.Exceptions;
+using AppGroupCar.Services.Bus.SeatHoldServices;
 using Microsoft.EntityFrameworkCore;
 using System.Text.Json;
 
@@ -9,10 +10,14 @@ namespace AppGroupCar.Services.Bus.ShowtimeSeatServices
     public class ShowtimeSeatService : IShowtimeSeatService
     {
         private readonly ApplicationDbContext _context;
+        private readonly ISeatHoldService _seatHoldService;
 
-        public ShowtimeSeatService(ApplicationDbContext context)
+        public ShowtimeSeatService(
+            ApplicationDbContext context,
+            ISeatHoldService seatHoldService)
         {
             _context = context;
+            _seatHoldService = seatHoldService;
         }
 
         public async Task<List<ShowtimeSeatResponseDto>> GetSeatMapAsync(Guid showtimeId)
@@ -53,15 +58,50 @@ namespace AppGroupCar.Services.Bus.ShowtimeSeatServices
 
         private async Task<List<ShowtimeSeatResponseDto>> LoadSeatMapAsync(Guid showtimeId)
         {
-            return await _context.Seats
+            var dbSeats = await _context.Seats
+                .AsNoTracking()
                 .Where(x => x.ShowtimeId == showtimeId && x.DeleteAt == null)
                 .OrderBy(x => x.SeatNumber)
-                .Select(x => new ShowtimeSeatResponseDto
+                .Select(x => new
                 {
-                    SeatNumber = x.SeatNumber,
-                    Status = x.Status.ToString()
+                    x.SeatNumber,
+                    x.Status
                 })
                 .ToListAsync();
+
+            if (dbSeats.Count == 0)
+                return new List<ShowtimeSeatResponseDto>();
+
+            var heldRaw = await _seatHoldService.GetHeldSeatNumbersAsync(
+                showtimeId,
+                dbSeats.Select(s => s.SeatNumber));
+
+            var heldSet = new HashSet<string>(
+                (heldRaw ?? Enumerable.Empty<string>()).Select(s => s.Trim()),
+                StringComparer.OrdinalIgnoreCase);
+
+            return dbSeats.Select(s =>
+            {
+                var isHeldOnRedis = heldSet.Contains(s.SeatNumber.Trim());
+
+                string status;
+                if (s.Status == SeatStatus.Available || s.Status == SeatStatus.Holding)
+                {
+                    status = isHeldOnRedis
+                        ? SeatStatus.Holding.ToString()
+                        : SeatStatus.Available.ToString();
+                }
+                else
+                {
+                    status = s.Status.ToString();
+                }
+
+                return new ShowtimeSeatResponseDto
+                {
+                    SeatNumber = s.SeatNumber,
+                    Status = status
+                };
+            }).ToList();
         }
 
         private async Task<SeatLayoutSnapshotDto> LoadSeatLayoutAsync(Guid showtimeId)
@@ -99,7 +139,7 @@ namespace AppGroupCar.Services.Bus.ShowtimeSeatServices
                 Id = seatLayout.Id,
                 SeatLayoutName = seatLayout.SeatLayoutName,
                 SeatCapacity = seatLayout.SeatCapacity,
-                LayoutJson = JsonSerializer.Deserialize<JsonElement>(seatLayout.LayoutJson, (JsonSerializerOptions)null),
+                LayoutJson = JsonSerializer.Deserialize<JsonElement>(seatLayout.LayoutJson, (JsonSerializerOptions?)null),
                 Description = seatLayout.Description
             };
         }

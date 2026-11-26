@@ -2,6 +2,7 @@ using AppGroupCar.AutoMapper;
 using AppGroupCar.AutoMapper.Bus;
 using AppGroupCar.Data;
 using AppGroupCar.Entities;
+using AppGroupCar.Entities.Bus;
 using AppGroupCar.Entities.Identity;
 using AppGroupCar.Helpers;
 using AppGroupCar.Hubs;
@@ -16,6 +17,7 @@ using AppGroupCar.Services.Auth.TokenServices;
 using AppGroupCar.Services.Auth.UserServices;
 using AppGroupCar.Services.Bus.BusRoute;
 using AppGroupCar.Services.Bus.BookingServices;
+using AppGroupCar.Services.Bus.SeatHoldServices;
 using AppGroupCar.Services.Market.BookingItemServices;
 using AppGroupCar.Services.Market.BookingOfferServices;
 using AppGroupCar.Services.Market.BookingServices;
@@ -101,12 +103,13 @@ namespace AppGroupCar
                 .Enrich.FromLogContext());
 
                 // Add services to the container.
-                builder.Services.AddMemoryCache();
 
                 // Redis & CacheService
                 var redisConn = builder.Configuration.GetConnectionString("Redis") ?? "localhost:6379,password=GroupCar@Redis2026,abortConnect=false";
                 builder.Services.AddSingleton<IConnectionMultiplexer>(sp => ConnectionMultiplexer.Connect(redisConn));
                 builder.Services.AddSingleton<ICacheService, CacheService>();
+                builder.Services.AddSingleton<ISeatHoldService, RedisSeatHoldService>();
+                builder.Services.AddHostedService<SeatHoldExpirationWorker>();
 
                 builder.Services.AddControllers();
                 builder.Services.AddEndpointsApiExplorer();
@@ -317,15 +320,53 @@ namespace AppGroupCar
                 // Kích hoạt giao diện quản lý Job của Hangfire
                 app.UseHangfireDashboard("/hangfire"); // Truy cập http://localhost:port/hangfire để xem
 
-                // Đăng ký Recurring Job tự động quét giải phóng vé giữ chỗ hết hạn mỗi phút
+                // Gỡ bỏ Hangfire job giữ chỗ cũ và dọn sạch dữ liệu Holding legacy tồn đọng trong DB (nếu có)
                 using (var scope = app.Services.CreateScope())
                 {
-                    var recurringJobManager = scope.ServiceProvider.GetRequiredService<IRecurringJobManager>();
-                    recurringJobManager.AddOrUpdate<IBusBookingService>(
-                        "release-expired-bus-bookings",
-                        service => service.ReleaseExpiredBookingsAsync(),
-                        "*/1 * * * *"
-                    );
+                    var services = scope.ServiceProvider;
+                    try
+                    {
+                        var recurringJobManager = services.GetRequiredService<IRecurringJobManager>();
+                        recurringJobManager.RemoveIfExists("release-expired-bus-bookings");
+
+                        var dbContext = services.GetRequiredService<ApplicationDbContext>();
+                        var nowUtc = DateTime.UtcNow;
+
+                        var legacyHeldSeats = await dbContext.Seats
+                            .Where(s => s.Status == SeatStatus.Holding)
+                            .ToListAsync();
+                        foreach (var seat in legacyHeldSeats)
+                        {
+                            seat.Status = SeatStatus.Available;
+                            seat.LastUpdatedAt = nowUtc;
+                            seat.LastUpdateAt = nowUtc;
+                        }
+
+                        var legacyHeldBookings = await dbContext.BusBookings
+                            .Where(b => b.Status == BusBookingStatus.Holding)
+                            .ToListAsync();
+                        foreach (var booking in legacyHeldBookings)
+                        {
+                            booking.Status = BusBookingStatus.Cancelled;
+                            booking.ExpireAt = null;
+                            booking.LastUpdateAt = nowUtc;
+                        }
+
+                        if (legacyHeldSeats.Count > 0 || legacyHeldBookings.Count > 0)
+                        {
+                            await dbContext.SaveChangesAsync();
+                            var logger = services.GetRequiredService<ILogger<Program>>();
+                            logger.LogInformation(
+                                "Đã dọn dẹp dữ liệu giữ chỗ legacy trong DB: {SeatCount} ghế về Available, {BookingCount} đơn về Cancelled.",
+                                legacyHeldSeats.Count,
+                                legacyHeldBookings.Count);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        var logger = services.GetRequiredService<ILogger<Program>>();
+                        logger.LogWarning(ex, "Không thể dọn dẹp dữ liệu giữ chỗ legacy khi khởi động.");
+                    }
                 }
 
                 app.UseSerilogRequestLogging();

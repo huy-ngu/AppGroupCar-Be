@@ -127,6 +127,43 @@ namespace AppGroupCar.Services.Common.CacheServices
             return result;
         }
 
+        public async Task<long> GetVersionAsync(string versionKey)
+        {
+            try
+            {
+                var db = _redis.GetDatabase();
+                var value = await db.StringGetAsync(versionKey);
+                if (value.HasValue && long.TryParse(value.ToString(), out var version))
+                {
+                    return version;
+                }
+
+                await db.StringSetAsync(versionKey, 1, TimeSpan.FromHours(24), When.NotExists);
+                return 1;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Redis error on GetVersionAsync for key: {Key}", versionKey);
+                return 1;
+            }
+        }
+
+        public async Task<long> IncrementVersionAsync(string versionKey)
+        {
+            try
+            {
+                var db = _redis.GetDatabase();
+                var newVersion = await db.StringIncrementAsync(versionKey);
+                await db.KeyExpireAsync(versionKey, TimeSpan.FromHours(24));
+                return newVersion;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "Redis error on IncrementVersionAsync for key: {Key}", versionKey);
+                return 1;
+            }
+        }
+
         private static TimeSpan ApplyJitter(TimeSpan expiry)
         {
             // Add random jitter of 5% - 15% to mitigate cache avalanche

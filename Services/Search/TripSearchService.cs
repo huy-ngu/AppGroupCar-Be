@@ -5,6 +5,7 @@ using AppGroupCar.DTO.ResponseDTO.Search;
 using AppGroupCar.Entities;
 using AppGroupCar.Entities.Bus;
 using AppGroupCar.Entities.Market;
+using AppGroupCar.Services.Common.CacheServices;
 using AppGroupCar.Services.RouteRules;
 using Microsoft.EntityFrameworkCore;
 
@@ -14,6 +15,7 @@ namespace AppGroupCar.Services.Search
     {
         private readonly ApplicationDbContext _context;
         private readonly IRouteRulePolicy _routeRulePolicy;
+        private readonly ICacheService _cacheService;
 
         private sealed class LocationSearchSet
         {
@@ -66,10 +68,12 @@ namespace AppGroupCar.Services.Search
 
         public TripSearchService(
             ApplicationDbContext context,
-            IRouteRulePolicy routeRulePolicy)
+            IRouteRulePolicy routeRulePolicy,
+            ICacheService cacheService)
         {
             _context = context;
             _routeRulePolicy = routeRulePolicy;
+            _cacheService = cacheService;
         }
 
         public async Task<PagedResult<TripSearchItemDTO>> SearchTripsAsync(TripSearchParameters parameters)
@@ -80,6 +84,39 @@ namespace AppGroupCar.Services.Search
                 return CreateEmptyResult(parameters);
             }
 
+            // Đảm bảo số trang và kích thước trang hợp lệ
+            if (parameters.PageNumber <= 0) parameters.PageNumber = 1;
+            if (parameters.PageSize <= 0) parameters.PageSize = 10;
+
+            var versionTag = await BuildVersionTagAsync(selectedServices);
+            string cacheKey = BuildSearchCacheKey(parameters, selectedServices, versionTag);
+
+            // Cache kết quả tìm kiếm phân trang 2 phút (tự động cộng thêm Jitter chống Cache Avalanche)
+            return await _cacheService.GetOrSetAsync(
+                cacheKey,
+                () => SearchTripsInternalAsync(parameters, selectedServices),
+                TimeSpan.FromMinutes(2));
+        }
+
+        private async Task<string> BuildVersionTagAsync(IReadOnlyCollection<TripType> selectedServices)
+        {
+            var vBus = selectedServices.Contains(TripType.Bus)
+                ? await _cacheService.GetVersionAsync(SearchCacheKeys.BusVersion)
+                : 0;
+            var vShared = selectedServices.Contains(TripType.SharedRide)
+                ? await _cacheService.GetVersionAsync(SearchCacheKeys.SharedRideVersion)
+                : 0;
+            var vTruck = selectedServices.Contains(TripType.Truck)
+                ? await _cacheService.GetVersionAsync(SearchCacheKeys.TruckVersion)
+                : 0;
+
+            return $"{vBus}-{vShared}-{vTruck}";
+        }
+
+        private async Task<PagedResult<TripSearchItemDTO>> SearchTripsInternalAsync(
+            TripSearchParameters parameters,
+            IReadOnlyCollection<TripType> selectedServices)
+        {
             var locationSets = await ResolveLocationSearchSetsAsync(
                 parameters.PickupLocationId,
                 parameters.DropoffLocationId);
@@ -128,6 +165,22 @@ namespace AppGroupCar.Services.Search
                 PageNumber = parameters.PageNumber,
                 PageSize = parameters.PageSize
             };
+        }
+
+        private static string BuildSearchCacheKey(
+            TripSearchParameters p,
+            IReadOnlyCollection<TripType> selectedServices,
+            string versionTag)
+        {
+            var serviceStr = string.Join(",", selectedServices.OrderBy(s => (int)s));
+            var pickup = p.PickupLocationId?.ToString("N") ?? "none";
+            var dropoff = p.DropoffLocationId?.ToString("N") ?? "none";
+            var date = p.DepartureDate?.ToString("yyyyMMdd") ?? "none";
+            var time = p.DepartureTime?.ToString("HHmm") ?? "none";
+            var from = p.DepartureFrom?.ToString("yyyyMMddHHmm") ?? "none";
+            var nearby = p.EnableNearbySearch ? $"1_{p.ExpandPickupLocation}_{p.ExpandDropoffLocation}" : "0";
+
+            return $"search:trips:v={versionTag}:p={pickup}:d={dropoff}:date={date}:time={time}:from={from}:s={serviceStr}:nb={nearby}:page={p.PageNumber}:size={p.PageSize}";
         }
 
         private async Task<List<TripSearchResult>> LoadTripsBySourcesAsync(

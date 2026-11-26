@@ -11,6 +11,5 @@ namespace AppGroupCar.Services.Bus.BookingServices
         Task<BusBookingDetailResponseDto> GetDetailAsync(Guid bookingId, Guid userId);
         Task<BusBookingResponseDto> CancelBookingAsync(Guid bookingId, Guid userId);
         Task<BusBookingResponseDto> ConfirmPaymentAsync(Guid bookingId, Guid userId, ConfirmBusBookingPaymentRequest dto);
-        Task<int> ReleaseExpiredBookingsAsync();
     }
 }

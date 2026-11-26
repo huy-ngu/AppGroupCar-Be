@@ -5,6 +5,7 @@ using AppGroupCar.Entities;
 using AppGroupCar.Entities.Market;
 using AppGroupCar.Exceptions;
 using AppGroupCar.Repositories.BaseRepo;
+using AppGroupCar.Services.Common.CacheServices;
 using AppGroupCar.Services.RouteRules;
 using AutoMapper;
 using Microsoft.EntityFrameworkCore;
@@ -24,6 +25,7 @@ namespace AppGroupCar.Services.Market.OfferServices
         private readonly IMapper _mapper;
         private readonly IRouteValidationService _routeValidationService;
         private readonly IRouteRulePolicy _routeRulePolicy;
+        private readonly ICacheService _cacheService;
 
         public OfferService(
             IBaseRepository<Offer> repo,
@@ -36,7 +38,8 @@ namespace AppGroupCar.Services.Market.OfferServices
             IBaseRepository<Location> locationRepo,
             IMapper mapper,
             IRouteValidationService routeValidationService,
-            IRouteRulePolicy routeRulePolicy)
+            IRouteRulePolicy routeRulePolicy,
+            ICacheService cacheService)
         {
             _repo = repo;
             _vehicleRepo = vehicleRepo;
@@ -49,6 +52,7 @@ namespace AppGroupCar.Services.Market.OfferServices
             _mapper = mapper;
             _routeValidationService = routeValidationService;
             _routeRulePolicy = routeRulePolicy;
+            _cacheService = cacheService;
         }
 
         public async Task DeleteAsync(Guid driverId, Guid id)
@@ -61,6 +65,11 @@ namespace AppGroupCar.Services.Market.OfferServices
 
             _repo.Delete(offer);
             await _repo.SaveChangesAsync();
+
+            var versionKey = offer.ServiceType == ServiceType.Truck
+                ? SearchCacheKeys.TruckVersion
+                : SearchCacheKeys.SharedRideVersion;
+            await _cacheService.IncrementVersionAsync(versionKey);
         }
 
         public async Task<IEnumerable<GetOfferDTO>> GetAllAsync()
@@ -313,6 +322,11 @@ namespace AppGroupCar.Services.Market.OfferServices
             _repo.Update(offer);
             await _repo.SaveChangesAsync();
 
+            var versionKey = offer.ServiceType == ServiceType.Truck
+                ? SearchCacheKeys.TruckVersion
+                : SearchCacheKeys.SharedRideVersion;
+            await _cacheService.IncrementVersionAsync(versionKey);
+
             return _mapper.Map<GetOfferDTO>(offer);
         }
 
@@ -392,10 +406,26 @@ namespace AppGroupCar.Services.Market.OfferServices
             await _repoOfferDetail.AddAsync(offerDetail);
             await _repo.SaveChangesAsync();
 
+            await _cacheService.IncrementVersionAsync(SearchCacheKeys.SharedRideVersion);
+
             return _mapper.Map<GetOfferDTO>(offer);
         }
 
         public async Task<PagedResult<GetOfferSharedRideDTO>> GetOfferSharedRideAsync(GetOfferForUserRequestDTO request)
+        {
+            if (request.PageNumber <= 0) request.PageNumber = 1;
+            if (request.PageSize <= 0) request.PageSize = 10;
+
+            var version = await _cacheService.GetVersionAsync(SearchCacheKeys.SharedRideVersion);
+            string cacheKey = $"market:offer:shared:v={version}:p={request.PickupLocationId?.ToString("N") ?? "none"}:d={request.DropoffLocationId?.ToString("N") ?? "none"}:t={request.startTime?.ToString("yyyyMMddHHmm") ?? "none"}_{request.endTime?.ToString("yyyyMMddHHmm") ?? "none"}:pr={request.startPrice?.ToString() ?? "none"}_{request.endPrice?.ToString() ?? "none"}:page={request.PageNumber}:size={request.PageSize}";
+
+            return await _cacheService.GetOrSetAsync(
+                cacheKey,
+                () => GetOfferSharedRideInternalAsync(request),
+                TimeSpan.FromMinutes(2));
+        }
+
+        private async Task<PagedResult<GetOfferSharedRideDTO>> GetOfferSharedRideInternalAsync(GetOfferForUserRequestDTO request)
         {
             var pickupStopTypes = _routeRulePolicy.PickupStopTypes.ToList();
             var dropoffStopTypes = _routeRulePolicy.DropoffStopTypes.ToList();
@@ -541,6 +571,11 @@ namespace AppGroupCar.Services.Market.OfferServices
             _repo.Update(offer);
             await _repo.SaveChangesAsync();
 
+            var versionKey = offer.ServiceType == ServiceType.Truck
+                ? SearchCacheKeys.TruckVersion
+                : SearchCacheKeys.SharedRideVersion;
+            await _cacheService.IncrementVersionAsync(versionKey);
+
             return _mapper.Map<GetOfferDTO>(offer);
         }
 
@@ -585,6 +620,11 @@ namespace AppGroupCar.Services.Market.OfferServices
             _repo.Update(offer);
             await _repo.SaveChangesAsync();
 
+            var versionKey = offer.ServiceType == ServiceType.Truck
+                ? SearchCacheKeys.TruckVersion
+                : SearchCacheKeys.SharedRideVersion;
+            await _cacheService.IncrementVersionAsync(versionKey);
+
             return _mapper.Map<GetOfferDTO>(offer);
         }
 
@@ -617,6 +657,11 @@ namespace AppGroupCar.Services.Market.OfferServices
 
             _repo.Update(offer);
             await _repo.SaveChangesAsync();
+
+            var versionKey = offer.ServiceType == ServiceType.Truck
+                ? SearchCacheKeys.TruckVersion
+                : SearchCacheKeys.SharedRideVersion;
+            await _cacheService.IncrementVersionAsync(versionKey);
 
             return _mapper.Map<GetOfferDTO>(offer);
         }
@@ -652,6 +697,11 @@ namespace AppGroupCar.Services.Market.OfferServices
 
             _repo.Update(offer);
             await _repo.SaveChangesAsync();
+
+            var versionKey = offer.ServiceType == ServiceType.Truck
+                ? SearchCacheKeys.TruckVersion
+                : SearchCacheKeys.SharedRideVersion;
+            await _cacheService.IncrementVersionAsync(versionKey);
 
             return _mapper.Map<GetOfferDTO>(offer);
         }

@@ -8,6 +8,8 @@ using AppGroupCar.Entities;
 using AppGroupCar.Entities.Bus;
 using AppGroupCar.Exceptions;
 using AppGroupCar.Hubs;
+using AppGroupCar.Services.Bus.SeatHoldServices;
+using AppGroupCar.Services.Common.CacheServices;
 using AutoMapper;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
@@ -21,23 +23,32 @@ namespace AppGroupCar.Services.Bus.BookingServices
         private readonly IMapper _mapper;
         private readonly IHubContext<SeatHub> _seatHub;
         private readonly ILogger<BusBookingService> _logger;
+        private readonly ISeatHoldService _seatHoldService;
+        private readonly ICacheService? _cacheService;
 
         public BusBookingService(
             ApplicationDbContext context,
             IMapper mapper,
             IHubContext<SeatHub> seatHub,
-            ILogger<BusBookingService> logger)
+            ILogger<BusBookingService> logger,
+            ISeatHoldService seatHoldService,
+            ICacheService? cacheService = null)
         {
             _context = context;
             _mapper = mapper;
             _seatHub = seatHub;
             _logger = logger;
+            _seatHoldService = seatHoldService;
+            _cacheService = cacheService;
         }
 
         public async Task<BusBookingResponseDto> CreateAsync(Guid userId, CreateBusBookingRequest dto)
         {
             if (userId == Guid.Empty)
                 throw new AppException(401, "Invalid user");
+
+            if (dto == null)
+                throw new AppException(400, "Invalid booking request");
 
             if (dto.PickupLocationId == Guid.Empty || dto.DropoffLocationId == Guid.Empty)
                 throw new AppException(400, "Invalid pickup or dropoff location");
@@ -47,6 +58,9 @@ namespace AppGroupCar.Services.Bus.BookingServices
 
             var seatNumbers = NormalizeSeatNumbers(dto.SeatNumbers);
 
+            if (seatNumbers.Count > 6)
+                throw new AppException(400, "Chỉ được giữ tối đa 6 ghế mỗi lần");
+
             if (!Enum.IsDefined(typeof(BusBookingStatus), dto.Status) ||
                 dto.Status == BusBookingStatus.Cancelled ||
                 dto.Status == BusBookingStatus.Expired)
@@ -54,13 +68,13 @@ namespace AppGroupCar.Services.Bus.BookingServices
                 throw new AppException(400, "Invalid booking status");
             }
 
-            var showtime = await _context.BusShowtimes
-                .Include(x => x.Route)
-                    .ThenInclude(r => r.RoutePoints)
-                .FirstOrDefaultAsync(x => x.Id == dto.ShowtimeId && x.DeleteAt == null);
+            var showtime = await LoadShowtimeWithRouteAsync(dto.ShowtimeId);
 
             if (showtime == null)
                 throw new AppException(404, "Showtime not found");
+
+            if (showtime.Status is BusShowtimeStatus.Cancelled or BusShowtimeStatus.Hidden or BusShowtimeStatus.complete)
+                throw new AppException(400, "Chuyến xe không khả dụng để đặt vé");
 
             var routePoints = showtime.Route?.RoutePoints
                 .Where(x => x.DeleteAt == null)
@@ -85,95 +99,61 @@ namespace AppGroupCar.Services.Bus.BookingServices
             if (dropoffPoint.StopType is not (RouteStopType.Dropoff or RouteStopType.End))
                 throw new AppException(400, "Dropoff location is not allowed for this route point");
 
-            BusBooking? created = null;
+            var upperSeatNumbers = seatNumbers.Select(s => s.ToUpperInvariant()).ToList();
 
-            var strategy = _context.Database.CreateExecutionStrategy();
-            await strategy.ExecuteAsync(async () =>
+            var seats = await _context.Seats
+                .AsNoTracking()
+                .Where(x => x.ShowtimeId == dto.ShowtimeId
+                    && upperSeatNumbers.Contains(x.SeatNumber.ToUpper())
+                    && x.DeleteAt == null)
+                .OrderBy(x => x.SeatNumber)
+                .ToListAsync();
+
+            if (seats.Count != seatNumbers.Count)
+                throw new AppException(404, "Some seats not found");
+
+            var notAvailable = seats
+                .Where(x => x.Status != SeatStatus.Available)
+                .Select(x => x.SeatNumber)
+                .ToList();
+
+            if (notAvailable.Count > 0)
+                throw new AppException(409, "Một hoặc nhiều ghế đã được đặt hoặc khóa", notAvailable);
+
+            var now = DateTime.UtcNow;
+            var session = new SeatHoldSession
             {
-                await using var transaction = await _context.Database.BeginTransactionAsync();
-                try
+                HoldId = Guid.NewGuid(),
+                ShowtimeId = dto.ShowtimeId,
+                UserId = userId,
+                PickupLocationId = dto.PickupLocationId,
+                DropoffLocationId = dto.DropoffLocationId,
+                TotalPrice = showtime.Price * seats.Count,
+                CreatedAtUtc = now,
+                ExpireAtUtc = now.AddMinutes(15),
+                Seats = seats.Select(seat => new HeldSeatItem
                 {
-                    var seats = await _context.Seats
-                        .Where(x => x.ShowtimeId == dto.ShowtimeId && seatNumbers.Contains(x.SeatNumber) && x.DeleteAt == null)
-                        .ToListAsync();
+                    SeatId = seat.SeatId,
+                    SeatNumber = seat.SeatNumber,
+                    TicketCode = GenerateTicketCode()
+                }).ToList()
+            };
 
-                    if (seats.Count != seatNumbers.Count)
-                        throw new AppException(404, "Some seats not found");
+            var acquireResult = await _seatHoldService.AcquireHoldAsync(session);
 
-                    var notAvailable = seats
-                        .Where(x => x.Status != SeatStatus.Available)
-                        .Select(x => x.SeatNumber)
-                        .ToList();
+            if (!acquireResult.Succeeded)
+                throw new AppException(409, "Một hoặc nhiều ghế đã được người khác giữ chỗ", acquireResult.ConflictingSeats);
 
-                    if (notAvailable.Count > 0)
-                        throw new AppException(409, "Seats are not available", notAvailable);
+            if (acquireResult.ReleasedPreviousSeats != null && acquireResult.ReleasedPreviousSeats.Count > 0)
+            {
+                await BroadcastSeatStatusAsync(dto.ShowtimeId, acquireResult.ReleasedPreviousSeats, "Available");
+            }
 
-                    var now = DateTime.UtcNow;
+            var heldSeatNumbers = session.Seats.Select(s => s.SeatNumber).ToList();
+            await BroadcastSeatStatusAsync(dto.ShowtimeId, heldSeatNumbers, "Holding");
 
-                    created = new BusBooking
-                    {
-                        Id = Guid.NewGuid(),
-                        ShowtimeId = dto.ShowtimeId,
-                        UserId = userId,
-                        PickupLocationId = dto.PickupLocationId,
-                        DropoffLocationId = dto.DropoffLocationId,
-                        TotalPrice = showtime.Price * seats.Count,
-                        Status = BusBookingStatus.Holding,
-                        ExpireAt = now.AddMinutes(15)
-                    };
-
-                    _context.BusBookings.Add(created);
-
-                    foreach (var seat in seats)
-                    {
-                        _context.BusBookingSeats.Add(new BusBookingSeat
-                        {
-                            Id = Guid.NewGuid(),
-                            BookingId = created.Id,
-                            SeatId = seat.SeatId,
-                            SeatNumber = seat.SeatNumber,
-                            TicketCode = GenerateTicketCode(),
-                            IsCheckedIn = false
-                        });
-
-                        var oldStatus = seat.Status;
-                        seat.Status = SeatStatus.Holding;
-                        seat.LastUpdatedAt = now;
-
-                        _context.SeatStatusHistories.Add(new SeatStatusHistory
-                        {
-                            Id = Guid.NewGuid(),
-                            HistoryId = Guid.NewGuid(),
-                            SeatId = seat.SeatId,
-                            OldStatus = oldStatus,
-                            NewStatus = SeatStatus.Holding,
-                            Reason = "HOLD_RESERVATION",
-                            ChangedBy = userId,
-                            ChangedAt = now
-                        });
-                    }
-
-                    await _context.SaveChangesAsync();
-                    await transaction.CommitAsync();
-                }
-                catch (DbUpdateException)
-                {
-                    await transaction.RollbackAsync();
-                    throw new AppException(409, "Một hoặc nhiều ghế đã được người khác giữ hoặc đặt trước. Vui lòng chọn ghế khác.");
-                }
-                catch
-                {
-                    await transaction.RollbackAsync();
-                    throw;
-                }
-            });
-
-            if (created == null)
-                throw new AppException(500, "Booking creation failed");
-
-            await BroadcastSeatStatusAsync(dto.ShowtimeId, seatNumbers, "Holding");
-
-            return await GetByIdAsync(created.Id, userId);
+            var effectiveSession = acquireResult.Session ?? session;
+            return MapHoldSessionToResponseDto(effectiveSession, showtime, BusBookingStatus.Holding);
         }
 
         public async Task<List<BusBookingResponseDto>> GetMyBookingsAsync(Guid userId)
@@ -181,17 +161,51 @@ namespace AppGroupCar.Services.Bus.BookingServices
             if (userId == Guid.Empty)
                 throw new AppException(401, "Invalid user");
 
-            var bookings = await _context.BusBookings
-                .Where(x => x.UserId == userId && x.DeleteAt == null)
+            var activeHolds = await _seatHoldService.GetActiveHoldsByUserAsync(userId);
+
+            var dbBookings = await _context.BusBookings
+                .AsNoTracking()
+                .Where(x => x.UserId == userId && x.DeleteAt == null && x.Status != BusBookingStatus.Holding)
                 .Include(x => x.Seats)
                 .Include(x => x.Showtime)
-                .ThenInclude(s => s.Route)
-                .ThenInclude(r => r.RoutePoints)
-                .ThenInclude(rp => rp.Location)
+                    .ThenInclude(s => s.Route)
+                        .ThenInclude(r => r.RoutePoints)
+                            .ThenInclude(rp => rp.Location)
                 .OrderByDescending(x => x.CreatedAt)
                 .ToListAsync();
 
-            return _mapper.Map<List<BusBookingResponseDto>>(bookings);
+            var dbBookingIds = dbBookings.Select(b => b.Id).ToHashSet();
+            var now = DateTime.UtcNow;
+
+            var validHolds = (activeHolds ?? new List<SeatHoldSession>())
+                .Where(h => h.ExpireAtUtc > now && !dbBookingIds.Contains(h.HoldId))
+                .OrderByDescending(h => h.CreatedAtUtc)
+                .ToList();
+
+            var result = new List<BusBookingResponseDto>();
+
+            if (validHolds.Count > 0)
+            {
+                var heldShowtimeIds = validHolds.Select(h => h.ShowtimeId).Distinct().ToList();
+                var showtimesById = await _context.BusShowtimes
+                    .AsNoTracking()
+                    .Where(s => heldShowtimeIds.Contains(s.Id) && s.DeleteAt == null)
+                    .Include(s => s.Route)
+                        .ThenInclude(r => r.RoutePoints)
+                            .ThenInclude(rp => rp.Location)
+                    .ToDictionaryAsync(s => s.Id);
+
+                foreach (var hold in validHolds)
+                {
+                    if (showtimesById.TryGetValue(hold.ShowtimeId, out var showtime))
+                    {
+                        result.Add(MapHoldSessionToResponseDto(hold, showtime, BusBookingStatus.Holding));
+                    }
+                }
+            }
+
+            result.AddRange(_mapper.Map<List<BusBookingResponseDto>>(dbBookings));
+            return result;
         }
 
         public async Task<BusBookingResponseDto> GetByIdAsync(Guid bookingId, Guid userId)
@@ -199,17 +213,51 @@ namespace AppGroupCar.Services.Bus.BookingServices
             if (bookingId == Guid.Empty)
                 throw new AppException(400, "Invalid booking id");
 
+            if (userId == Guid.Empty)
+                throw new AppException(401, "Invalid user");
+
+            SeatHoldSession? holdSession = null;
+            AppException? redisUnavailableEx = null;
+
+            try
+            {
+                holdSession = await _seatHoldService.GetActiveHoldAsync(bookingId);
+            }
+            catch (AppException ex) when (ex.StatusCode == 503)
+            {
+                redisUnavailableEx = ex;
+                _logger.LogWarning(ex, "Redis unavailable while reading booking {BookingId}, falling back to database.", bookingId);
+            }
+
+            if (holdSession != null)
+            {
+                if (holdSession.UserId != userId)
+                    throw new AppException(404, "Booking not found");
+
+                var showtime = await LoadShowtimeWithRouteAsync(holdSession.ShowtimeId);
+                if (showtime == null)
+                    throw new AppException(404, "Showtime not found");
+
+                return MapHoldSessionToResponseDto(holdSession, showtime, BusBookingStatus.Holding);
+            }
+
             var booking = await _context.BusBookings
+                .AsNoTracking()
                 .Where(x => x.Id == bookingId && x.UserId == userId && x.DeleteAt == null)
                 .Include(x => x.Seats)
                 .Include(x => x.Showtime)
-                .ThenInclude(s => s.Route)
-                .ThenInclude(r => r.RoutePoints)
-                .ThenInclude(rp => rp.Location)
+                    .ThenInclude(s => s.Route)
+                        .ThenInclude(r => r.RoutePoints)
+                            .ThenInclude(rp => rp.Location)
                 .FirstOrDefaultAsync();
 
             if (booking == null)
+            {
+                if (redisUnavailableEx != null)
+                    throw redisUnavailableEx;
+
                 throw new AppException(404, "Booking not found");
+            }
 
             return _mapper.Map<BusBookingResponseDto>(booking);
         }
@@ -218,6 +266,71 @@ namespace AppGroupCar.Services.Bus.BookingServices
         {
             if (bookingId == Guid.Empty)
                 throw new AppException(400, "Invalid booking id");
+
+            if (userId == Guid.Empty)
+                throw new AppException(401, "Invalid user");
+
+            SeatHoldSession? holdSession = null;
+            AppException? redisUnavailableEx = null;
+
+            try
+            {
+                holdSession = await _seatHoldService.GetActiveHoldAsync(bookingId);
+            }
+            catch (AppException ex) when (ex.StatusCode == 503)
+            {
+                redisUnavailableEx = ex;
+                _logger.LogWarning(ex, "Redis unavailable while reading booking detail {BookingId}, falling back to database.", bookingId);
+            }
+
+            if (holdSession != null)
+            {
+                if (holdSession.UserId != userId)
+                    throw new AppException(404, "Booking not found");
+
+                var heldShowtime = await _context.BusShowtimes
+                    .AsNoTracking()
+                    .Where(s => s.Id == holdSession.ShowtimeId && s.DeleteAt == null)
+                    .Include(s => s.Company)
+                    .Include(s => s.Route)
+                        .ThenInclude(r => r.RoutePoints)
+                            .ThenInclude(rp => rp.Location)
+                    .Include(s => s.CompanyVehicle)
+                        .ThenInclude(v => v.VehicleSeatLayout)
+                    .Include(s => s.CompanyDriver)
+                        .ThenInclude(d => d.User)
+                    .Include(s => s.Seats)
+                    .FirstOrDefaultAsync();
+
+                if (heldShowtime == null)
+                    throw new AppException(404, "Showtime not found");
+
+                return new BusBookingDetailResponseDto
+                {
+                    BookingId = holdSession.HoldId,
+                    ShowtimeId = holdSession.ShowtimeId,
+                    UserId = holdSession.UserId,
+                    PickupLocationId = holdSession.PickupLocationId,
+                    DropoffLocationId = holdSession.DropoffLocationId,
+                    TotalPrice = holdSession.TotalPrice,
+                    Status = BusBookingStatus.Holding,
+                    ExpireAt = holdSession.ExpireAtUtc,
+                    DepartureDate = heldShowtime.DepartureDate,
+                    DepartureTime = heldShowtime.DepartureTime,
+                    SeatCount = holdSession.Seats.Count,
+                    StartPoint = MapRoutePoint(heldShowtime.Route, RouteStopType.Start),
+                    EndPoint = MapRoutePoint(heldShowtime.Route, RouteStopType.End),
+                    Seats = holdSession.Seats.Select(s => new BusBookingSeatResponseDto
+                    {
+                        SeatId = s.SeatId,
+                        SeatNumber = s.SeatNumber,
+                        TicketCode = s.TicketCode,
+                        IsCheckedIn = false,
+                        CheckedInAt = null
+                    }).ToList(),
+                    Showtime = BuildShowtimeDetailDto(heldShowtime)
+                };
+            }
 
             var booking = await _context.BusBookings
                 .AsNoTracking()
@@ -240,9 +353,327 @@ namespace AppGroupCar.Services.Bus.BookingServices
                 .FirstOrDefaultAsync();
 
             if (booking == null)
+            {
+                if (redisUnavailableEx != null)
+                    throw redisUnavailableEx;
+
                 throw new AppException(404, "Booking not found");
+            }
 
             var showtime = booking.Showtime;
+
+            return new BusBookingDetailResponseDto
+            {
+                BookingId = booking.Id,
+                ShowtimeId = booking.ShowtimeId,
+                UserId = booking.UserId,
+                PickupLocationId = booking.PickupLocationId,
+                DropoffLocationId = booking.DropoffLocationId,
+                TotalPrice = booking.TotalPrice,
+                Status = booking.Status,
+                ExpireAt = booking.ExpireAt,
+                DepartureDate = showtime.DepartureDate,
+                DepartureTime = showtime.DepartureTime,
+                SeatCount = booking.Seats.Count,
+                StartPoint = MapRoutePoint(showtime.Route, RouteStopType.Start),
+                EndPoint = MapRoutePoint(showtime.Route, RouteStopType.End),
+                Seats = _mapper.Map<List<BusBookingSeatResponseDto>>(booking.Seats),
+                Showtime = BuildShowtimeDetailDto(showtime)
+            };
+        }
+
+        public async Task<BusBookingResponseDto> CancelBookingAsync(Guid bookingId, Guid userId)
+        {
+            if (bookingId == Guid.Empty)
+                throw new AppException(400, "Invalid booking id");
+
+            if (userId == Guid.Empty)
+                throw new AppException(401, "Invalid user");
+
+            var holdSession = await _seatHoldService.GetActiveHoldAsync(bookingId);
+
+            if (holdSession == null)
+            {
+                var existsInDb = await _context.BusBookings
+                    .AsNoTracking()
+                    .AnyAsync(x => x.Id == bookingId && x.DeleteAt == null);
+
+                if (existsInDb)
+                    throw new AppException(400, "Chỉ có thể hủy phiên đang giữ chỗ chưa thanh toán");
+
+                throw new AppException(404, "Phiên giữ chỗ không tồn tại hoặc đã hết hạn");
+            }
+
+            await EnsureOwnerOrAdminAsync(holdSession.UserId, userId, "Bạn không có quyền hủy đơn đặt vé này");
+
+            var showtime = await LoadShowtimeWithRouteAsync(holdSession.ShowtimeId);
+
+            await _seatHoldService.ReleaseHoldAsync(bookingId);
+
+            var seatNumbers = holdSession.Seats.Select(s => s.SeatNumber).ToList();
+            await BroadcastSeatStatusAsync(holdSession.ShowtimeId, seatNumbers, "Available");
+
+            return MapHoldSessionToResponseDto(holdSession, showtime, BusBookingStatus.Cancelled);
+        }
+
+        public async Task<BusBookingResponseDto> ConfirmPaymentAsync(Guid bookingId, Guid userId, ConfirmBusBookingPaymentRequest dto)
+        {
+            if (bookingId == Guid.Empty)
+                throw new AppException(400, "Invalid booking id");
+
+            if (userId == Guid.Empty)
+                throw new AppException(401, "Invalid user");
+
+            if (dto == null || (dto.Status != BusBookingStatus.Paid && dto.Status != BusBookingStatus.Cash))
+                throw new AppException(400, "Invalid payment status");
+
+            var holdSession = await _seatHoldService.GetActiveHoldAsync(bookingId);
+
+            if (holdSession == null)
+            {
+                var existingBooking = await _context.BusBookings
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(x => x.Id == bookingId && x.DeleteAt == null);
+
+                if (existingBooking != null)
+                    throw new AppException(400, "Đơn đặt vé này đã được xử lý thanh toán trước đó");
+
+                throw new AppException(400, "Phiên giữ chỗ không tồn tại hoặc đã hết hạn 15 phút. Vui lòng chọn lại ghế.");
+            }
+
+            await EnsureOwnerOrAdminAsync(holdSession.UserId, userId, "Bạn không có quyền xác nhận đơn đặt vé này");
+
+            if (!await _seatHoldService.TryLockForPaymentAsync(bookingId))
+                throw new AppException(409, "Đơn giữ chỗ đang được xử lý thanh toán");
+
+            try
+            {
+                var strategy = _context.Database.CreateExecutionStrategy();
+                var isRelational = _context.Database.IsRelational();
+
+                await strategy.ExecuteAsync(async () =>
+                {
+                    await using var transaction = isRelational
+                        ? await _context.Database.BeginTransactionAsync()
+                        : null;
+
+                    try
+                    {
+                        var alreadyExists = await _context.BusBookings
+                            .AnyAsync(x => x.Id == holdSession.HoldId && x.DeleteAt == null);
+
+                        if (alreadyExists)
+                            throw new AppException(400, "Đơn đặt vé này đã được xử lý thanh toán trước đó");
+
+                        var seatIds = holdSession.Seats.Select(s => s.SeatId).Distinct().ToList();
+                        var seats = await _context.Seats
+                            .Where(s => s.ShowtimeId == holdSession.ShowtimeId && seatIds.Contains(s.SeatId) && s.DeleteAt == null)
+                            .ToListAsync();
+
+                        if (seats.Count != seatIds.Count)
+                            throw new AppException(404, "Some seats not found");
+
+                        var notAvailable = seats
+                            .Where(s => s.Status != SeatStatus.Available)
+                            .Select(s => s.SeatNumber)
+                            .ToList();
+
+                        if (notAvailable.Count > 0)
+                            throw new AppException(409, "Một hoặc nhiều ghế đã được đặt hoặc khóa", notAvailable);
+
+                        var now = DateTime.UtcNow;
+
+                        var booking = new BusBooking
+                        {
+                            Id = holdSession.HoldId,
+                            ShowtimeId = holdSession.ShowtimeId,
+                            UserId = holdSession.UserId,
+                            PickupLocationId = holdSession.PickupLocationId,
+                            DropoffLocationId = holdSession.DropoffLocationId,
+                            TotalPrice = holdSession.TotalPrice,
+                            Status = dto.Status,
+                            ExpireAt = null,
+                            CreatedAt = now,
+                            LastUpdateAt = now
+                        };
+
+                        _context.BusBookings.Add(booking);
+
+                        foreach (var heldSeat in holdSession.Seats)
+                        {
+                            _context.BusBookingSeats.Add(new BusBookingSeat
+                            {
+                                Id = Guid.NewGuid(),
+                                BookingId = booking.Id,
+                                SeatId = heldSeat.SeatId,
+                                SeatNumber = heldSeat.SeatNumber,
+                                TicketCode = string.IsNullOrWhiteSpace(heldSeat.TicketCode)
+                                    ? GenerateTicketCode()
+                                    : heldSeat.TicketCode,
+                                IsCheckedIn = false
+                            });
+                        }
+
+                        foreach (var seat in seats)
+                        {
+                            seat.Status = SeatStatus.Booked;
+                            seat.LastUpdatedAt = now;
+
+                            _context.SeatStatusHistories.Add(new SeatStatusHistory
+                            {
+                                Id = Guid.NewGuid(),
+                                HistoryId = Guid.NewGuid(),
+                                SeatId = seat.SeatId,
+                                OldStatus = SeatStatus.Available,
+                                NewStatus = SeatStatus.Booked,
+                                Reason = "PAYMENT_CONFIRMED",
+                                ChangedBy = userId,
+                                ChangedAt = now
+                            });
+                        }
+
+                        await _context.SaveChangesAsync();
+
+                        if (transaction != null)
+                            await transaction.CommitAsync();
+                    }
+                    catch (DbUpdateException)
+                    {
+                        if (transaction != null)
+                            await transaction.RollbackAsync();
+
+                        throw new AppException(409, "Một hoặc nhiều ghế đã được người khác đặt trước. Vui lòng chọn ghế khác.");
+                    }
+                    catch
+                    {
+                        if (transaction != null)
+                            await transaction.RollbackAsync();
+
+                        throw;
+                    }
+                });
+
+                try
+                {
+                    await _seatHoldService.ReleaseHoldAsync(bookingId);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed to release Redis seat hold {HoldId} after payment confirmation commit.", bookingId);
+                }
+
+                if (_cacheService != null)
+                {
+                    await _cacheService.IncrementVersionAsync(SearchCacheKeys.BusVersion);
+                }
+
+                var seatNumbers = holdSession.Seats.Select(s => s.SeatNumber).ToList();
+                await BroadcastSeatStatusAsync(holdSession.ShowtimeId, seatNumbers, "Booked");
+
+                var confirmed = await _context.BusBookings
+                    .AsNoTracking()
+                    .Where(x => x.Id == bookingId && x.DeleteAt == null)
+                    .Include(x => x.Seats)
+                    .Include(x => x.Showtime)
+                        .ThenInclude(s => s.Route)
+                            .ThenInclude(r => r.RoutePoints)
+                                .ThenInclude(rp => rp.Location)
+                    .FirstOrDefaultAsync();
+
+                if (confirmed == null)
+                    throw new AppException(500, "Confirmed booking could not be loaded");
+
+                return _mapper.Map<BusBookingResponseDto>(confirmed);
+            }
+            finally
+            {
+                try
+                {
+                    await _seatHoldService.UnlockPaymentAsync(bookingId);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning(ex, "Failed to unlock payment lock for hold {HoldId}.", bookingId);
+                }
+            }
+        }
+
+        private async Task EnsureOwnerOrAdminAsync(Guid ownerUserId, Guid currentUserId, string forbiddenMessage)
+        {
+            if (ownerUserId == currentUserId)
+                return;
+
+            var isAdmin = await (from ur in _context.UserRoles
+                                 join r in _context.Roles on ur.RoleId equals r.Id
+                                 where ur.UserId == currentUserId && (r.Name == "Admin" || r.Name == "ADMIN_COMPANY")
+                                 select ur).AnyAsync();
+
+            if (!isAdmin)
+                throw new AppException(403, forbiddenMessage);
+        }
+
+        private Task<BusShowtime?> LoadShowtimeWithRouteAsync(Guid showtimeId)
+        {
+            return _context.BusShowtimes
+                .AsNoTracking()
+                .Where(x => x.Id == showtimeId && x.DeleteAt == null)
+                .Include(x => x.Route)
+                    .ThenInclude(r => r.RoutePoints)
+                        .ThenInclude(rp => rp.Location)
+                .FirstOrDefaultAsync();
+        }
+
+        private static BusBookingResponseDto MapHoldSessionToResponseDto(
+            SeatHoldSession session,
+            BusShowtime? showtime,
+            BusBookingStatus status)
+        {
+            return new BusBookingResponseDto
+            {
+                BookingId = session.HoldId,
+                ShowtimeId = session.ShowtimeId,
+                UserId = session.UserId,
+                PickupLocationId = session.PickupLocationId,
+                DropoffLocationId = session.DropoffLocationId,
+                TotalPrice = session.TotalPrice,
+                Status = status,
+                ExpireAt = status == BusBookingStatus.Holding ? session.ExpireAtUtc : null,
+                DepartureDate = showtime?.DepartureDate ?? default,
+                DepartureTime = showtime?.DepartureTime ?? default,
+                SeatCount = session.Seats.Count,
+                StartPoint = MapRoutePoint(showtime?.Route, RouteStopType.Start)!,
+                EndPoint = MapRoutePoint(showtime?.Route, RouteStopType.End)!,
+                Seats = session.Seats.Select(s => new BusBookingSeatResponseDto
+                {
+                    SeatId = s.SeatId,
+                    SeatNumber = s.SeatNumber,
+                    TicketCode = s.TicketCode,
+                    IsCheckedIn = false,
+                    CheckedInAt = null
+                }).ToList()
+            };
+        }
+
+        private static BusRoutePointDto? MapRoutePoint(AppGroupCar.Entities.Bus.BusRoute? route, RouteStopType stopType)
+        {
+            var point = route?.RoutePoints?
+                .Where(rp => rp.DeleteAt == null)
+                .FirstOrDefault(rp => rp.StopType == stopType);
+
+            if (point == null)
+                return null;
+
+            return new BusRoutePointDto
+            {
+                LocationId = point.LocationId,
+                LocationName = point.Location?.Name ?? string.Empty,
+                StopType = point.StopType.ToString(),
+                Sequence = point.Sequence
+            };
+        }
+
+        private static BusShowtimeDetailResponseDto BuildShowtimeDetailDto(BusShowtime showtime)
+        {
             var routePoints = showtime.Route.RoutePoints
                 .Where(rp => rp.DeleteAt == null)
                 .OrderBy(rp => rp.Sequence)
@@ -267,7 +698,7 @@ namespace AppGroupCar.Services.Bus.BookingServices
 
             var vehicleLayout = showtime.CompanyVehicle.VehicleSeatLayout;
 
-            var showtimeDetail = new BusShowtimeDetailResponseDto
+            return new BusShowtimeDetailResponseDto
             {
                 Id = showtime.Id,
                 CompanyId = showtime.CompanyId,
@@ -298,243 +729,6 @@ namespace AppGroupCar.Services.Bus.BookingServices
                     LicenseClass = showtime.CompanyDriver.LicenseClass
                 }
             };
-
-            return new BusBookingDetailResponseDto
-            {
-                BookingId = booking.Id,
-                ShowtimeId = booking.ShowtimeId,
-                UserId = booking.UserId,
-                TotalPrice = booking.TotalPrice,
-                Status = booking.Status,
-                ExpireAt = booking.ExpireAt,
-                Seats = _mapper.Map<List<BusBookingSeatResponseDto>>(booking.Seats),
-                Showtime = showtimeDetail
-            };
-        }
-
-        public async Task<BusBookingResponseDto> CancelBookingAsync(Guid bookingId, Guid userId)
-        {
-            if (bookingId == Guid.Empty)
-                throw new AppException(400, "Invalid booking id");
-
-            if (userId == Guid.Empty)
-                throw new AppException(401, "Invalid user");
-
-            var booking = await _context.BusBookings
-                .Include(x => x.Seats)
-                .FirstOrDefaultAsync(x => x.Id == bookingId && x.DeleteAt == null);
-
-            if (booking == null)
-                throw new AppException(404, "Booking not found");
-
-            if (booking.UserId != userId)
-            {
-                var isAdmin = await (from ur in _context.UserRoles
-                                     join r in _context.Roles on ur.RoleId equals r.Id
-                                     where ur.UserId == userId && (r.Name == "Admin" || r.Name == "ADMIN_COMPANY")
-                                     select ur).AnyAsync();
-                if (!isAdmin)
-                    throw new AppException(403, "Bạn không có quyền hủy đơn đặt vé này");
-            }
-
-            if (booking.Status != BusBookingStatus.Holding)
-            {
-                throw new AppException(400, "Chỉ có thể hủy đơn đặt vé đang ở trạng thái giữ chỗ");
-            }
-
-            var now = DateTime.UtcNow;
-            booking.Status = BusBookingStatus.Cancelled;
-            booking.LastUpdateAt = now;
-
-            var seatIds = booking.Seats.Select(s => s.SeatId).ToList();
-            foreach (var bookingSeat in booking.Seats)
-            {
-                bookingSeat.DeleteAt = now;
-                bookingSeat.LastUpdateAt = now;
-            }
-
-            var seats = await _context.Seats
-                .Where(s => seatIds.Contains(s.SeatId) && s.DeleteAt == null)
-                .ToListAsync();
-
-            foreach (var seat in seats)
-            {
-                var oldStatus = seat.Status;
-                seat.Status = SeatStatus.Available;
-                seat.LastUpdatedAt = now;
-
-                _context.SeatStatusHistories.Add(new SeatStatusHistory
-                {
-                    Id = Guid.NewGuid(),
-                    HistoryId = Guid.NewGuid(),
-                    SeatId = seat.SeatId,
-                    OldStatus = oldStatus,
-                    NewStatus = SeatStatus.Available,
-                    Reason = "USER_CANCELLED",
-                    ChangedBy = userId,
-                    ChangedAt = now
-                });
-            }
-
-            await _context.SaveChangesAsync();
-
-            var result = await _context.BusBookings
-                .Where(x => x.Id == bookingId && x.DeleteAt == null)
-                .Include(x => x.Seats)
-                .Include(x => x.Showtime)
-                    .ThenInclude(s => s.Route)
-                        .ThenInclude(r => r.RoutePoints)
-                            .ThenInclude(rp => rp.Location)
-                .FirstOrDefaultAsync();
-
-            var seatNumbers = seats.Select(s => s.SeatNumber).ToList();
-            await BroadcastSeatStatusAsync(result!.ShowtimeId, seatNumbers, "Available");
-
-            return _mapper.Map<BusBookingResponseDto>(result);
-        }
-
-        public async Task<BusBookingResponseDto> ConfirmPaymentAsync(Guid bookingId, Guid userId, ConfirmBusBookingPaymentRequest dto)
-        {
-            if (bookingId == Guid.Empty)
-                throw new AppException(400, "Invalid booking id");
-
-            if (userId == Guid.Empty)
-                throw new AppException(401, "Invalid user");
-
-            if (dto == null || (dto.Status != BusBookingStatus.Paid && dto.Status != BusBookingStatus.Cash))
-            {
-                throw new AppException(400, "Invalid payment status");
-            }
-
-            var booking = await _context.BusBookings
-                .Include(x => x.Seats)
-                .FirstOrDefaultAsync(x => x.Id == bookingId && x.DeleteAt == null);
-
-            if (booking == null)
-                throw new AppException(404, "Booking not found");
-
-            if (booking.UserId != userId)
-            {
-                var isAdmin = await (from ur in _context.UserRoles
-                                     join r in _context.Roles on ur.RoleId equals r.Id
-                                     where ur.UserId == userId && (r.Name == "Admin" || r.Name == "ADMIN_COMPANY")
-                                     select ur).AnyAsync();
-                if (!isAdmin)
-                    throw new AppException(403, "Bạn không có quyền xác nhận đơn đặt vé này");
-            }
-
-            if (booking.Status != BusBookingStatus.Holding)
-            {
-                throw new AppException(400, "Chỉ có thể xác nhận thanh toán cho đơn đặt vé đang ở trạng thái giữ chỗ");
-            }
-
-            var now = DateTime.UtcNow;
-            if (booking.ExpireAt.HasValue && booking.ExpireAt.Value < now)
-            {
-                throw new AppException(400, "Thời gian giữ chỗ đã hết hạn. Vui lòng đặt lại.");
-            }
-
-            booking.Status = dto.Status;
-            booking.ExpireAt = null;
-            booking.LastUpdateAt = now;
-
-            var seatIds = booking.Seats.Select(s => s.SeatId).ToList();
-            var seats = await _context.Seats
-                .Where(s => seatIds.Contains(s.SeatId) && s.DeleteAt == null)
-                .ToListAsync();
-
-            foreach (var seat in seats)
-            {
-                var oldStatus = seat.Status;
-                seat.Status = SeatStatus.Booked;
-                seat.LastUpdatedAt = now;
-
-                _context.SeatStatusHistories.Add(new SeatStatusHistory
-                {
-                    Id = Guid.NewGuid(),
-                    HistoryId = Guid.NewGuid(),
-                    SeatId = seat.SeatId,
-                    OldStatus = oldStatus,
-                    NewStatus = SeatStatus.Booked,
-                    Reason = "PAYMENT_CONFIRMED",
-                    ChangedBy = userId,
-                    ChangedAt = now
-                });
-            }
-
-            await _context.SaveChangesAsync();
-
-            var result = await _context.BusBookings
-                .Where(x => x.Id == bookingId && x.DeleteAt == null)
-                .Include(x => x.Seats)
-                .Include(x => x.Showtime)
-                    .ThenInclude(s => s.Route)
-                        .ThenInclude(r => r.RoutePoints)
-                            .ThenInclude(rp => rp.Location)
-                .FirstOrDefaultAsync();
-
-            var seatNumbers = seats.Select(s => s.SeatNumber).ToList();
-            await BroadcastSeatStatusAsync(result!.ShowtimeId, seatNumbers, "Booked");
-
-            return _mapper.Map<BusBookingResponseDto>(result);
-        }
-
-        public async Task<int> ReleaseExpiredBookingsAsync()
-        {
-            var now = DateTime.UtcNow;
-            var expiredBookings = await _context.BusBookings
-                .Where(x => x.Status == BusBookingStatus.Holding && x.ExpireAt != null && x.ExpireAt <= now && x.DeleteAt == null)
-                .Include(x => x.Seats)
-                .ToListAsync();
-
-            if (expiredBookings.Count == 0)
-                return 0;
-
-            var allSeatIds = expiredBookings.SelectMany(b => b.Seats).Select(s => s.SeatId).Distinct().ToList();
-            var seats = await _context.Seats
-                .Where(s => allSeatIds.Contains(s.SeatId) && s.DeleteAt == null)
-                .ToDictionaryAsync(s => s.SeatId);
-
-            foreach (var booking in expiredBookings)
-            {
-                booking.Status = BusBookingStatus.Expired;
-                booking.LastUpdateAt = now;
-
-                foreach (var bookingSeat in booking.Seats)
-                {
-                    bookingSeat.DeleteAt = now;
-                    bookingSeat.LastUpdateAt = now;
-
-                    if (seats.TryGetValue(bookingSeat.SeatId, out var seat))
-                    {
-                        var oldStatus = seat.Status;
-                        seat.Status = SeatStatus.Available;
-                        seat.LastUpdatedAt = now;
-
-                        _context.SeatStatusHistories.Add(new SeatStatusHistory
-                        {
-                            Id = Guid.NewGuid(),
-                            HistoryId = Guid.NewGuid(),
-                            SeatId = seat.SeatId,
-                            OldStatus = oldStatus,
-                            NewStatus = SeatStatus.Available,
-                            Reason = "EXPIRED",
-                            ChangedBy = booking.UserId,
-                            ChangedAt = now
-                        });
-                    }
-                }
-            }
-
-            await _context.SaveChangesAsync();
-
-            foreach (var booking in expiredBookings)
-            {
-                var seatNumbers = booking.Seats.Select(s => s.SeatNumber).ToList();
-                await BroadcastSeatStatusAsync(booking.ShowtimeId, seatNumbers, "Available");
-            }
-
-            return expiredBookings.Count;
         }
 
         private async Task BroadcastSeatStatusAsync(Guid showtimeId, IEnumerable<string> seatNumbers, string status)
@@ -568,6 +762,7 @@ namespace AppGroupCar.Services.Bus.BookingServices
             var normalized = seatNumbers
                 .Select(x => x?.Trim())
                 .Where(x => !string.IsNullOrWhiteSpace(x))
+                .Select(x => x!)
                 .ToList();
 
             if (normalized.Count == 0)

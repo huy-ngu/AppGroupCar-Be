@@ -7,6 +7,7 @@ using AppGroupCar.DTO.ResponseDTO.Bus.ShowtimeResponse;
 using AppGroupCar.Entities.Bus;
 using AppGroupCar.Exceptions;
 using AppGroupCar.Services.Bus.BusRoute;
+using AppGroupCar.Services.Common.CacheServices;
 using AutoMapper;
 using AutoMapper.QueryableExtensions;
 using Microsoft.EntityFrameworkCore;
@@ -20,16 +21,19 @@ namespace AppGroupCar.Services.Bus.ShowtimeServices
         private readonly IMapper _mapper;
         private readonly IBusRouteService _busRouteService;
         private readonly BusShowtimeSeatCreator _seatCreator;
+        private readonly ICacheService _cacheService;
 
         public BusShowtimeService(
             ApplicationDbContext context,
             IMapper mapper,
-            IBusRouteService busRouteService)
+            IBusRouteService busRouteService,
+            ICacheService cacheService)
         {
             _context = context;
             _mapper = mapper;
             _busRouteService = busRouteService;
             _seatCreator = new BusShowtimeSeatCreator(_context);
+            _cacheService = cacheService;
         }
 
         public async Task<BusShowtimeResponse> CreateAsync(
@@ -80,6 +84,8 @@ namespace AppGroupCar.Services.Bus.ShowtimeServices
                     throw;
                 }
             });
+
+            await _cacheService.IncrementVersionAsync(SearchCacheKeys.BusVersion);
 
             return await GetResponseByIdAsync(showtime.Id, companyId)
                 ?? throw new AppException(404, "Showtime not found");
@@ -272,6 +278,7 @@ namespace AppGroupCar.Services.Bus.ShowtimeServices
             entity.LastUpdateAt = DateTime.UtcNow;
 
             await _context.SaveChangesAsync();
+            await _cacheService.IncrementVersionAsync(SearchCacheKeys.BusVersion);
 
             return await GetResponseByIdAsync(entity.Id, companyId)
                 ?? throw new AppException(404, "Showtime not found");
@@ -297,6 +304,7 @@ namespace AppGroupCar.Services.Bus.ShowtimeServices
 
             await _context.SaveChangesAsync();
             await AddShowtimeLogAsync(entity.Id, userId, "DELETE", entity.Status, entity.Status);
+            await _cacheService.IncrementVersionAsync(SearchCacheKeys.BusVersion);
         }
 
         public async Task<BusShowtimeResponse> ChangeStatusAsync(
@@ -319,6 +327,7 @@ namespace AppGroupCar.Services.Bus.ShowtimeServices
 
             await _context.SaveChangesAsync();
             await AddShowtimeLogAsync(entity.Id, userId, "CHANGE_STATUS", oldStatus, entity.Status);
+            await _cacheService.IncrementVersionAsync(SearchCacheKeys.BusVersion);
 
             return await GetResponseByIdAsync(entity.Id, companyId)
                 ?? throw new AppException(404, "Showtime not found");
@@ -548,6 +557,17 @@ namespace AppGroupCar.Services.Bus.ShowtimeServices
             param.PageNumber = param.PageNumber <= 0 ? 1 : param.PageNumber;
             param.PageSize = param.PageSize <= 0 ? 10 : param.PageSize;
 
+            var version = await _cacheService.GetVersionAsync(SearchCacheKeys.BusVersion);
+            string cacheKey = $"bus:showtimes:search:v={version}:p={param.PickupLocationId:N}:d={param.DropoffLocationId:N}:date={param.StartDate:yyyyMMdd}_{param.EndDate:yyyyMMdd}:time={param.StartTime:HHmm}_{param.EndTime:HHmm}:price={param.StartPrice}_{param.EndPrice}:page={param.PageNumber}:size={param.PageSize}";
+
+            return await _cacheService.GetOrSetAsync(
+                cacheKey,
+                () => SearchInternalAsync(param),
+                TimeSpan.FromMinutes(2));
+        }
+
+        private async Task<PagedResult<BusShowtimeSearchResponse>> SearchInternalAsync(BusShowtimeSearchParameters param)
+        {
             // 2. Tạo subquery lấy danh sách RouteId hợp lệ (Chỉ chạy dưới DB, chưa ToList)
             var validRouteIdsQuery = _context.BusRoutePoints
                 .Where(p => p.LocationId == param.PickupLocationId && p.DeleteAt == null)

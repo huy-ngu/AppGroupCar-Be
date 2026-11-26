@@ -5,6 +5,7 @@ using AppGroupCar.Entities;
 using AppGroupCar.Entities.Market;
 using AppGroupCar.Exceptions;
 using AppGroupCar.Repositories.BaseRepo;
+using AppGroupCar.Services.Common.CacheServices;
 using AppGroupCar.Services.RouteRules;
 using AutoMapper;
 using Microsoft.EntityFrameworkCore;
@@ -21,6 +22,7 @@ namespace AppGroupCar.Services.Market.OfferServices.OfferShipmentServices
         private readonly IMapper _mapper;
         private readonly IRouteValidationService _routeValidationService;
         private readonly IRouteRulePolicy _routeRulePolicy;
+        private readonly ICacheService _cacheService;
 
         public OfferShipmentService(
             IBaseRepository<Offer> offerRepo,
@@ -30,7 +32,8 @@ namespace AppGroupCar.Services.Market.OfferServices.OfferShipmentServices
             IBaseRepository<Location> locationRepo,
             IMapper mapper,
             IRouteValidationService routeValidationService,
-            IRouteRulePolicy routeRulePolicy)
+            IRouteRulePolicy routeRulePolicy,
+            ICacheService cacheService)
         {
             _offerRepo = offerRepo;
             _cargoRepo = cargoRepo;
@@ -40,6 +43,7 @@ namespace AppGroupCar.Services.Market.OfferServices.OfferShipmentServices
             _mapper = mapper;
             _routeValidationService = routeValidationService;
             _routeRulePolicy = routeRulePolicy;
+            _cacheService = cacheService;
         }
 
         public async Task<GetOfferDTO> CreateWithCargoAsync(Guid driverId, CreateOfferShipmentRequestDTO request)
@@ -116,10 +120,26 @@ namespace AppGroupCar.Services.Market.OfferServices.OfferShipmentServices
             await _cargoRepo.AddAsync(cargo);
             await _offerRepo.SaveChangesAsync();
 
+            await _cacheService.IncrementVersionAsync(SearchCacheKeys.TruckVersion);
+
             return _mapper.Map<GetOfferDTO>(offer);
         }
 
         public async Task<PagedResult<GetOfferShipmentDTO>> GetOfferShipmentAsync(GetOfferForUserRequestDTO request)
+        {
+            if (request.PageNumber <= 0) request.PageNumber = 1;
+            if (request.PageSize <= 0) request.PageSize = 10;
+
+            var version = await _cacheService.GetVersionAsync(SearchCacheKeys.TruckVersion);
+            string cacheKey = $"market:offer:shipment:v={version}:p={request.PickupLocationId?.ToString("N") ?? "none"}:d={request.DropoffLocationId?.ToString("N") ?? "none"}:t={request.startTime?.ToString("yyyyMMddHHmm") ?? "none"}_{request.endTime?.ToString("yyyyMMddHHmm") ?? "none"}:pr={request.startPrice?.ToString() ?? "none"}_{request.endPrice?.ToString() ?? "none"}:page={request.PageNumber}:size={request.PageSize}";
+
+            return await _cacheService.GetOrSetAsync(
+                cacheKey,
+                () => GetOfferShipmentInternalAsync(request),
+                TimeSpan.FromMinutes(2));
+        }
+
+        private async Task<PagedResult<GetOfferShipmentDTO>> GetOfferShipmentInternalAsync(GetOfferForUserRequestDTO request)
         {
             var pickupStopTypes = _routeRulePolicy.PickupStopTypes.ToList();
             var dropoffStopTypes = _routeRulePolicy.DropoffStopTypes.ToList();

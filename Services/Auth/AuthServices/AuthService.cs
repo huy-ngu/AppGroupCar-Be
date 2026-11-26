@@ -1,4 +1,4 @@
-﻿using AppGroupCar.DTO.RequestDTO.Auth;
+using AppGroupCar.DTO.RequestDTO.Auth;
 using AppGroupCar.DTO.ResponseDTO;
 using AppGroupCar.Entities;
 using AppGroupCar.Exceptions;
@@ -10,7 +10,6 @@ using Azure.Core;
 using Google.Apis.Auth;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.WebUtilities;
-using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Configuration;
 using System.IdentityModel.Tokens.Jwt;
 using System.Linq;
@@ -27,16 +26,14 @@ namespace AppGroupCar.Services.Auth.AuthServices
         private readonly ITokenService _tokenService;
         private readonly IRefreshTokenRepository _refreshTokenRepository;
         private readonly IPhotoService _photoService;
-        private IMemoryCache _cache;
 
-        public AuthService(IUserRepository userRepository, IConfiguration configuration, ITokenService tokenService, IRefreshTokenRepository refreshTokenRepository, IPhotoService photoService, IMemoryCache cache)
+        public AuthService(IUserRepository userRepository, IConfiguration configuration, ITokenService tokenService, IRefreshTokenRepository refreshTokenRepository, IPhotoService photoService)
         {
             _userRepository = userRepository;
             _configuration = configuration;
             _tokenService = tokenService;
             _refreshTokenRepository = refreshTokenRepository;
             _photoService = photoService;
-            _cache = cache;
         }
 
         public async Task<(bool Success, IEnumerable<string> Errors)> RegisterAsync(RegisterRequestDTO request)
