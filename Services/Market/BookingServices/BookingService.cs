@@ -4,8 +4,10 @@ using AppGroupCar.DTO.RequestDTO.Market.Booking;
 using AppGroupCar.DTO.ResponseDTO.Market;
 using AppGroupCar.Entities;
 using AppGroupCar.Entities.Market;
+using AppGroupCar.Entities.Wallet;
 using AppGroupCar.Exceptions;
 using AppGroupCar.Repositories.BaseRepo;
+using AppGroupCar.Services.Wallet;
 using Microsoft.EntityFrameworkCore;
 using System.Linq.Expressions;
 
@@ -17,17 +19,20 @@ namespace AppGroupCar.Services.Market.BookingServices
         private readonly IBaseRepository<BookingItem> _bookingItemRepository;
         private readonly IBaseRepository<Offer> _offerRepository;
         private readonly IBaseRepository<SharedRideOfferDetail> _sharedRideOfferDetailRepository;
+        private readonly IEscrowService _escrowService;
 
         public BookingService(
             IBaseRepository<Booking> bookingRepository,
             IBaseRepository<BookingItem> bookingItemRepository,
             IBaseRepository<Offer> offerRepository,
-            IBaseRepository<SharedRideOfferDetail> sharedRideOfferDetailRepository)
+            IBaseRepository<SharedRideOfferDetail> sharedRideOfferDetailRepository,
+            IEscrowService escrowService)
         {
             _bookingRepository = bookingRepository;
             _bookingItemRepository = bookingItemRepository;
             _offerRepository = offerRepository;
             _sharedRideOfferDetailRepository = sharedRideOfferDetailRepository;
+            _escrowService = escrowService;
         }
 
         public async Task<IEnumerable<BookingResponseDTO>> GetAllAsync()
@@ -431,6 +436,14 @@ namespace AppGroupCar.Services.Market.BookingServices
 
             _bookingRepository.Update(booking);
             await _bookingRepository.SaveChangesAsync();
+
+            if (booking.Status == BookingStatus.Compelete && booking.PaymentStatus == PaymentStatus.Paid)
+            {
+                await _escrowService.ReleaseEscrowByOrderAsync(
+                    PaymentOrderType.SharedRideBooking,
+                    booking.Id,
+                    "Hoàn thành chuyến xe ghép");
+            }
         }
 
         public async Task CancelAsync(Guid customerId, Guid bookingId)
@@ -456,10 +469,10 @@ namespace AppGroupCar.Services.Market.BookingServices
                 throw new AppException(400, "Booking đã bị hủy");
             }
 
-            //if (booking.Status == BookingStatus.Confirmed)
-            //{
-            //    throw new AppException(400, "Không thể hủy booking đã được xác nhận");
-            //}
+            if (booking.Status == BookingStatus.Compelete)
+            {
+                throw new AppException(400, "Không thể hủy booking đã hoàn thành");
+            }
 
             if (booking.Offer == null)
             {
@@ -471,12 +484,36 @@ namespace AppGroupCar.Services.Market.BookingServices
                 throw new AppException(404, "Không tìm thấy thông tin chi tiết chuyến xe");
             }
 
+            var departureUtc = booking.Offer.DepartureTime.Kind == DateTimeKind.Utc
+                ? booking.Offer.DepartureTime
+                : DateTime.SpecifyKind(booking.Offer.DepartureTime, DateTimeKind.Utc);
+
+            if (booking.PaymentStatus == PaymentStatus.Paid)
+            {
+                await _escrowService.RefundByCustomerCancelAsync(
+                    PaymentOrderType.SharedRideBooking,
+                    booking.Id,
+                    departureUtc,
+                    "Khách hàng hủy đặt xe ghép");
+                booking.PaymentStatus = PaymentStatus.Refunded;
+            }
+            else if ((departureUtc - DateTime.UtcNow).TotalHours < 4)
+            {
+                throw new AppException(400, "Không thể hủy đơn trong vòng 4 giờ trước giờ khởi hành");
+            }
+
+            var wasSeatReserved = booking.Status == BookingStatus.Accepted;
             booking.Status = BookingStatus.Cancelled;
             _bookingRepository.Update(booking);
 
             var sharedRideDetail = booking.Offer.SharedRideDetail;
-            sharedRideDetail.AvailableSeats += booking.Quantity;
-            _sharedRideOfferDetailRepository.Update(sharedRideDetail);
+            if (wasSeatReserved)
+            {
+                sharedRideDetail.AvailableSeats = Math.Min(
+                    sharedRideDetail.TotalSeats,
+                    sharedRideDetail.AvailableSeats + booking.Quantity);
+                _sharedRideOfferDetailRepository.Update(sharedRideDetail);
+            }
 
             await _bookingRepository.SaveChangesAsync();
         }
@@ -558,11 +595,55 @@ namespace AppGroupCar.Services.Market.BookingServices
                 throw new AppException(400, "Chỉ có thể từ chối booking ở trạng thái chờ");
             }
 
+            if (booking.PaymentStatus == PaymentStatus.Paid)
+            {
+                await _escrowService.RefundFullByProviderCancelAsync(
+                    PaymentOrderType.SharedRideBooking,
+                    booking.Id,
+                    "Tài xế từ chối đặt xe ghép");
+                booking.PaymentStatus = PaymentStatus.Refunded;
+            }
+
             // Cập nhật trạng thái booking thành Rejected
             booking.Status = BookingStatus.Rejected;
             _bookingRepository.Update(booking);
 
             await _bookingRepository.SaveChangesAsync();
+        }
+
+        public async Task CompleteBookingAsync(Guid driverId, Guid bookingId)
+        {
+            if (driverId == Guid.Empty || bookingId == Guid.Empty)
+            {
+                throw new AppException(400, "ID không hợp lệ");
+            }
+
+            var booking = await _bookingRepository.GetQueryable()
+                .Include(b => b.Offer)
+                .FirstOrDefaultAsync(b => b.Id == bookingId && b.DeleteAt == null)
+                ?? throw new AppException(404, "Không tìm thấy booking");
+
+            if (booking.Offer == null || booking.Offer.DriverId != driverId)
+            {
+                throw new AppException(403, "Bạn không có quyền hoàn thành booking này");
+            }
+
+            if (booking.Status != BookingStatus.Accepted)
+            {
+                throw new AppException(400, "Chỉ có thể hoàn thành booking đã được chấp nhận");
+            }
+
+            booking.Status = BookingStatus.Compelete;
+            _bookingRepository.Update(booking);
+            await _bookingRepository.SaveChangesAsync();
+
+            if (booking.PaymentStatus == PaymentStatus.Paid)
+            {
+                await _escrowService.ReleaseEscrowByOrderAsync(
+                    PaymentOrderType.SharedRideBooking,
+                    booking.Id,
+                    "Hoàn thành chuyến xe ghép");
+            }
         }
     }
 }

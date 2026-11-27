@@ -1,14 +1,17 @@
 using AppGroupCar.DTO.RequestDTO.Market.Shipment;
 using AppGroupCar.DTO.ResponseDTO.Market.ShipmentDTO;
 using AppGroupCar.Entities.Market;
+using AppGroupCar.Entities.Wallet;
 using AppGroupCar.Exceptions;
 using AppGroupCar.Repositories.BaseRepo;
+using AppGroupCar.Services.Wallet;
 using Microsoft.EntityFrameworkCore;
 
 namespace AppGroupCar.Services.Market.ShipmentServices
 {
     public class ShipmentService(
-            IBaseRepository<Shipment> _shipmentRepo
+            IBaseRepository<Shipment> _shipmentRepo,
+            IEscrowService _escrowService
         ) : IShipmentService
     {
         public async Task<GetShipmentDetailDTO> GetDetailByIdAsync(Guid userId, Guid shipmentId)
@@ -164,24 +167,36 @@ namespace AppGroupCar.Services.Market.ShipmentServices
 
         public async Task ReturnDelivery(Guid shipmentId)
         {
-            var shipment = await _shipmentRepo.GetByIdAsync(shipmentId) ?? throw new AppException(404, "Kh�ng t?n t?i ??n h�ng");
+            var shipment = await _shipmentRepo.GetByIdAsync(shipmentId) ?? throw new AppException(404, "Không tồn tại đơn hàng");
             shipment.ShipmentStatus = ShipmentStatus.Return;
             shipment.Price = shipment.Price * 2;
 
             _shipmentRepo.Update(shipment);
             await _shipmentRepo.SaveChangesAsync();
             return;
-
         }
 
         public async Task Compelete(Guid shipmentId)
         {
-            var shipment = await _shipmentRepo.GetByIdAsync(shipmentId) ?? throw new AppException(404, "Kh�ng t?n t?i ??n h�ng");
+            var shipment = await _shipmentRepo.GetByIdAsync(shipmentId) ?? throw new AppException(404, "Không tồn tại đơn hàng");
+            if (shipment.DeleteAt != null)
+            {
+                throw new AppException(404, "Không tồn tại đơn hàng");
+            }
+
             shipment.ShipmentStatus = ShipmentStatus.Delivered;
-            shipment.DeliveredDate = DateTime.Now;
+            shipment.DeliveredDate = DateTime.UtcNow;
 
             _shipmentRepo.Update(shipment);
             await _shipmentRepo.SaveChangesAsync();
+
+            if (shipment.PaymentStatus == PaymentStatus.Paid)
+            {
+                await _escrowService.ReleaseEscrowByOrderAsync(
+                    PaymentOrderType.TruckShipment,
+                    shipment.Id,
+                    "Giao hàng xe tải thành công");
+            }
         }
 
         public async Task UpdateAsync(Guid userId, UpdateShipmentDTO request)
@@ -193,7 +208,7 @@ namespace AppGroupCar.Services.Market.ShipmentServices
 
             var shipment = await _shipmentRepo.GetQueryable()
                 .Include(s => s.ShipmentOffer)
-                .ThenInclude(so => so.Request)
+                .ThenInclude(so => so!.Request)
                 .FirstOrDefaultAsync(s => s.Id == request.Id)
                 ?? throw new AppException(404, "Không tìm thấy bản ghi");
 
@@ -212,6 +227,10 @@ namespace AppGroupCar.Services.Market.ShipmentServices
             if (request.ShipmentStatus is not null)
             {
                 shipment.ShipmentStatus = (ShipmentStatus)request.ShipmentStatus;
+                if (shipment.ShipmentStatus == ShipmentStatus.Delivered)
+                {
+                    shipment.DeliveredDate ??= DateTime.UtcNow;
+                }
             }
 
             if (request.PaymentStatus is not null)
@@ -221,6 +240,14 @@ namespace AppGroupCar.Services.Market.ShipmentServices
 
             _shipmentRepo.Update(shipment);
             await _shipmentRepo.SaveChangesAsync();
+
+            if (shipment.ShipmentStatus == ShipmentStatus.Delivered && shipment.PaymentStatus == PaymentStatus.Paid)
+            {
+                await _escrowService.ReleaseEscrowByOrderAsync(
+                    PaymentOrderType.TruckShipment,
+                    shipment.Id,
+                    "Giao hàng xe tải thành công");
+            }
         }
 
         public async Task CancelAsync(Guid userId, Guid shipmentId)
@@ -232,7 +259,9 @@ namespace AppGroupCar.Services.Market.ShipmentServices
 
             var shipment = await _shipmentRepo.GetQueryable()
                 .Include(s => s.ShipmentOffer)
-                .ThenInclude(so => so.Request)
+                    .ThenInclude(so => so!.Request)
+                .Include(s => s.ShipmentOffer)
+                    .ThenInclude(so => so!.Offer)
                 .FirstOrDefaultAsync(s => s.Id == shipmentId)
                 ?? throw new AppException(404, "Không tìm thấy bản ghi");
 
@@ -246,9 +275,9 @@ namespace AppGroupCar.Services.Market.ShipmentServices
                 throw new AppException(404, "Không tìm thấy thông tin đơn vận chuyển");
             }
 
-            var isOwner = shipment.ShipmentOffer.DriverId == userId ||
-                          (shipment.ShipmentOffer.Request != null && shipment.ShipmentOffer.Request.CustomerId == userId);
-            if (!isOwner)
+            var isDriver = shipment.ShipmentOffer.DriverId == userId;
+            var isCustomer = shipment.ShipmentOffer.Request != null && shipment.ShipmentOffer.Request.CustomerId == userId;
+            if (!isDriver && !isCustomer)
             {
                 throw new AppException(403, "Bạn không được phép hủy đơn hàng này");
             }
@@ -266,6 +295,38 @@ namespace AppGroupCar.Services.Market.ShipmentServices
             if (shipment.ShipmentStatus == ShipmentStatus.Return)
             {
                 throw new AppException(400, "Không thể hủy đơn hàng đang hoàn trả");
+            }
+
+            var rawDeliveryDate = shipment.ShipmentOffer.Request?.DeliveryDate
+                ?? shipment.ShipmentOffer.Offer?.DepartureTime
+                ?? DateTime.UtcNow;
+            var deliveryDateUtc = rawDeliveryDate.Kind == DateTimeKind.Utc
+                ? rawDeliveryDate
+                : DateTime.SpecifyKind(rawDeliveryDate, DateTimeKind.Utc);
+
+            if (shipment.PaymentStatus == PaymentStatus.Paid)
+            {
+                if (isDriver)
+                {
+                    await _escrowService.RefundFullByProviderCancelAsync(
+                        PaymentOrderType.TruckShipment,
+                        shipment.Id,
+                        "Tài xế hủy đơn vận chuyển xe tải");
+                }
+                else
+                {
+                    await _escrowService.RefundByCustomerCancelAsync(
+                        PaymentOrderType.TruckShipment,
+                        shipment.Id,
+                        deliveryDateUtc,
+                        "Khách hàng hủy đơn vận chuyển xe tải");
+                }
+
+                shipment.PaymentStatus = PaymentStatus.Refunded;
+            }
+            else if (!isDriver && (deliveryDateUtc - DateTime.UtcNow).TotalHours < 4)
+            {
+                throw new AppException(400, "Không thể hủy đơn trong vòng 4 giờ trước giờ khởi hành");
             }
 
             shipment.ShipmentStatus = ShipmentStatus.Cancelled;
@@ -299,11 +360,19 @@ namespace AppGroupCar.Services.Market.ShipmentServices
 
             if (request.ShipmentStatus == ShipmentStatus.Delivered)
             {
-                shipment.DeliveredDate = DateTime.Now;
+                shipment.DeliveredDate = DateTime.UtcNow;
             }
 
             _shipmentRepo.Update(shipment);
             await _shipmentRepo.SaveChangesAsync();
+
+            if (request.ShipmentStatus == ShipmentStatus.Delivered && shipment.PaymentStatus == PaymentStatus.Paid)
+            {
+                await _escrowService.ReleaseEscrowByOrderAsync(
+                    PaymentOrderType.TruckShipment,
+                    shipment.Id,
+                    "Giao hàng xe tải thành công");
+            }
         }
     }
 }

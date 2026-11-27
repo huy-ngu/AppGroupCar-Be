@@ -11,6 +11,12 @@ namespace AppGroupCar.Entities.Wallet
         public Guid BookingId { get; set; }
 
         [Required]
+        public PaymentOrderType OrderType { get; set; } = PaymentOrderType.BusBooking;
+
+        [Required]
+        public Guid PayerUserId { get; set; }
+
+        [Required]
         [MaxLength(64)]
         public string Code { get; set; } = string.Empty;
 
@@ -21,8 +27,25 @@ namespace AppGroupCar.Entities.Wallet
         [Column(TypeName = "decimal(18,2)")]
         public decimal Amount { get; set; }
 
+        [Column(TypeName = "decimal(18,2)")]
+        public decimal WalletPaidAmount { get; set; }
+
+        [Column(TypeName = "decimal(18,2)")]
+        public decimal QrAmount { get; set; }
+
         [Required]
         public PaymentRecordStatus Status { get; set; } = PaymentRecordStatus.Pending;
+
+        public DateTime? PaidAt { get; set; }
+
+        public DateTime? ExpiredAt { get; set; }
+    }
+
+    public enum PaymentOrderType
+    {
+        BusBooking = 1,
+        SharedRideBooking = 2,
+        TruckShipment = 3
     }
 
     public enum PaymentMethod

@@ -47,7 +47,11 @@ namespace AppGroupCar.Entities.Wallet
         Payment = 2,
         Receive = 3,
         Refund = 4,
-        Withdraw = 5
+        Withdraw = 5,
+        PlatformCommission = 6,
+        CancellationCompensation = 7,
+        WithdrawFreeze = 8,
+        WithdrawUnfreeze = 9
     }
 
     public enum WalletTransactionStatus

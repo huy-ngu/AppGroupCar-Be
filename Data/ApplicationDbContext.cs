@@ -61,6 +61,8 @@ namespace AppGroupCar.Data
         public DbSet<Withdraw> Withdrawals { get; set; }
         public DbSet<WalletTransaction> WalletTransactions { get; set; }
         public DbSet<Payment> Payments { get; set; }
+        public DbSet<EscrowHold> EscrowHolds { get; set; }
+        public DbSet<SePayWebhookLog> SePayWebhookLogs { get; set; }
 
 
 
@@ -111,25 +113,55 @@ namespace AppGroupCar.Data
             builder.Entity<Withdraw>(b => b.ToTable("Withdrawals"));
             builder.Entity<WalletTransaction>(b => b.ToTable("WalletTransactions"));
             builder.Entity<Payment>(b => b.ToTable("Payments"));
+            builder.Entity<EscrowHold>(b => b.ToTable("EscrowHolds"));
+            builder.Entity<SePayWebhookLog>(b => b.ToTable("SePayWebhookLogs"));
             builder.Entity<BookingOffer>(b => b.ToTable("BookingOffers"));
 
             // Wallet
             builder.Entity<Wallet>(b =>
             {
+                b.Property(x => x.OwnerType)
+                    .HasConversion<int>()
+                    .HasDefaultValue(WalletOwnerType.User);
+
                 b.Property(x => x.Balance)
+                    .HasColumnType("decimal(18,2)");
+
+                b.Property(x => x.FrozenBalance)
                     .HasColumnType("decimal(18,2)");
 
                 b.Property(x => x.Status)
                     .HasConversion<int>();
 
+                b.Property(x => x.RowVersion)
+                    .IsRowVersion();
+
                 b.HasIndex(x => x.UserId)
-                    .IsUnique();
+                    .IsUnique()
+                    .HasFilter("[UserId] IS NOT NULL");
+
+                b.HasIndex(x => x.CompanyId)
+                    .IsUnique()
+                    .HasFilter("[CompanyId] IS NOT NULL");
+
+                b.HasIndex(x => x.OwnerType)
+                    .IsUnique()
+                    .HasDatabaseName("IX_Wallets_Platform_Singleton")
+                    .HasFilter("[OwnerType] = 3");
 
                 b.HasCheckConstraint("CK_Wallet_Balance_NonNegative", "[Balance] >= 0");
+                b.HasCheckConstraint("CK_Wallet_FrozenBalance_NonNegative", "[FrozenBalance] >= 0");
 
                 b.HasOne(x => x.User)
                     .WithMany()
                     .HasForeignKey(x => x.UserId)
+                    .IsRequired(false)
+                    .OnDelete(DeleteBehavior.Restrict);
+
+                b.HasOne(x => x.Company)
+                    .WithMany()
+                    .HasForeignKey(x => x.CompanyId)
+                    .IsRequired(false)
                     .OnDelete(DeleteBehavior.Restrict);
 
                 b.HasMany(x => x.Deposits)
@@ -190,6 +222,13 @@ namespace AppGroupCar.Data
                 b.Property(x => x.Amount)
                     .HasColumnType("decimal(18,2)");
 
+                b.Property(x => x.ActualReceivedAmount)
+                    .HasColumnType("decimal(18,2)");
+
+                b.Property(x => x.Purpose)
+                    .HasConversion<int>()
+                    .HasDefaultValue(DepositPurpose.WalletTopUp);
+
                 b.Property(x => x.Status)
                     .HasConversion<int>();
 
@@ -198,6 +237,8 @@ namespace AppGroupCar.Data
 
                 b.HasIndex(x => x.Code)
                     .IsUnique();
+
+                b.HasIndex(x => x.PaymentId);
 
                 b.HasIndex(x => x.ProviderTransactionId)
                     .IsUnique()
@@ -211,6 +252,16 @@ namespace AppGroupCar.Data
             {
                 b.Property(x => x.Amount)
                     .HasColumnType("decimal(18,2)");
+
+                b.Property(x => x.BankCode)
+                    .HasMaxLength(32)
+                    .HasDefaultValue(string.Empty);
+
+                b.Property(x => x.TransferReference)
+                    .HasMaxLength(128);
+
+                b.Property(x => x.RejectReason)
+                    .HasMaxLength(500);
 
                 b.Property(x => x.Status)
                     .HasConversion<int>();
@@ -245,6 +296,10 @@ namespace AppGroupCar.Data
             // Payment
             builder.Entity<Payment>(b =>
             {
+                b.Property(x => x.OrderType)
+                    .HasConversion<int>()
+                    .HasDefaultValue(PaymentOrderType.BusBooking);
+
                 b.Property(x => x.PaymentMethod)
                     .HasConversion<int>();
 
@@ -254,12 +309,80 @@ namespace AppGroupCar.Data
                 b.Property(x => x.Amount)
                     .HasColumnType("decimal(18,2)");
 
+                b.Property(x => x.WalletPaidAmount)
+                    .HasColumnType("decimal(18,2)");
+
+                b.Property(x => x.QrAmount)
+                    .HasColumnType("decimal(18,2)");
+
                 b.HasIndex(x => x.Code)
                     .IsUnique();
 
                 b.HasIndex(x => x.BookingId);
 
+                b.HasIndex(x => new { x.OrderType, x.BookingId });
+
                 b.HasCheckConstraint("CK_Payment_Amount_Positive", "[Amount] > 0");
+            });
+
+            // EscrowHold
+            builder.Entity<EscrowHold>(b =>
+            {
+                b.Property(x => x.OrderType)
+                    .HasConversion<int>();
+
+                b.Property(x => x.Status)
+                    .HasConversion<int>();
+
+                b.Property(x => x.GrossAmount)
+                    .HasColumnType("decimal(18,2)");
+
+                b.Property(x => x.PlatformFeeRate)
+                    .HasColumnType("decimal(5,4)");
+
+                b.Property(x => x.PlatformFeeAmount)
+                    .HasColumnType("decimal(18,2)");
+
+                b.Property(x => x.PayeeNetAmount)
+                    .HasColumnType("decimal(18,2)");
+
+                b.Property(x => x.RefundedAmount)
+                    .HasColumnType("decimal(18,2)");
+
+                b.Property(x => x.Note)
+                    .HasMaxLength(500);
+
+                b.HasIndex(x => x.PaymentId)
+                    .IsUnique();
+
+                b.HasIndex(x => new { x.OrderType, x.OrderId });
+
+                b.HasOne(x => x.Payment)
+                    .WithMany()
+                    .HasForeignKey(x => x.PaymentId)
+                    .OnDelete(DeleteBehavior.Restrict);
+
+                b.HasOne(x => x.PayerWallet)
+                    .WithMany()
+                    .HasForeignKey(x => x.PayerWalletId)
+                    .OnDelete(DeleteBehavior.Restrict);
+
+                b.HasOne(x => x.PayeeWallet)
+                    .WithMany()
+                    .HasForeignKey(x => x.PayeeWalletId)
+                    .OnDelete(DeleteBehavior.Restrict);
+            });
+
+            // SePayWebhookLog
+            builder.Entity<SePayWebhookLog>(b =>
+            {
+                b.Property(x => x.TransferAmount)
+                    .HasColumnType("decimal(18,2)");
+
+                b.HasIndex(x => x.SePayTransactionId)
+                    .IsUnique();
+
+                b.HasIndex(x => x.MatchedCode);
             });
 
             builder.Entity<Seat>(entity =>

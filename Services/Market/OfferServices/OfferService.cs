@@ -3,10 +3,12 @@ using AppGroupCar.DTO.RequestDTO.Market.Offer;
 using AppGroupCar.DTO.ResponseDTO.Market.Offer;
 using AppGroupCar.Entities;
 using AppGroupCar.Entities.Market;
+using AppGroupCar.Entities.Wallet;
 using AppGroupCar.Exceptions;
 using AppGroupCar.Repositories.BaseRepo;
 using AppGroupCar.Services.Common.CacheServices;
 using AppGroupCar.Services.RouteRules;
+using AppGroupCar.Services.Wallet;
 using AutoMapper;
 using Microsoft.EntityFrameworkCore;
 
@@ -26,6 +28,7 @@ namespace AppGroupCar.Services.Market.OfferServices
         private readonly IRouteValidationService _routeValidationService;
         private readonly IRouteRulePolicy _routeRulePolicy;
         private readonly ICacheService _cacheService;
+        private readonly IEscrowService _escrowService;
 
         public OfferService(
             IBaseRepository<Offer> repo,
@@ -39,7 +42,8 @@ namespace AppGroupCar.Services.Market.OfferServices
             IMapper mapper,
             IRouteValidationService routeValidationService,
             IRouteRulePolicy routeRulePolicy,
-            ICacheService cacheService)
+            ICacheService cacheService,
+            IEscrowService escrowService)
         {
             _repo = repo;
             _vehicleRepo = vehicleRepo;
@@ -53,6 +57,7 @@ namespace AppGroupCar.Services.Market.OfferServices
             _routeValidationService = routeValidationService;
             _routeRulePolicy = routeRulePolicy;
             _cacheService = cacheService;
+            _escrowService = escrowService;
         }
 
         public async Task DeleteAsync(Guid driverId, Guid id)
@@ -564,6 +569,15 @@ namespace AppGroupCar.Services.Market.OfferServices
 
             foreach (var booking in relatedBookings)
             {
+                if (booking.PaymentStatus == PaymentStatus.Paid)
+                {
+                    await _escrowService.RefundFullByProviderCancelAsync(
+                        PaymentOrderType.SharedRideBooking,
+                        booking.Id,
+                        "Tài xế hủy chuyến xe ghép");
+                    booking.PaymentStatus = PaymentStatus.Refunded;
+                }
+
                 booking.Status = BookingStatus.Cancelled;
                 _bookingRepo.Update(booking);
             }
@@ -603,6 +617,15 @@ namespace AppGroupCar.Services.Market.OfferServices
 
             foreach (var shipment in relatedShipments)
             {
+                if (shipment.PaymentStatus == PaymentStatus.Paid)
+                {
+                    await _escrowService.RefundFullByProviderCancelAsync(
+                        PaymentOrderType.TruckShipment,
+                        shipment.Id,
+                        "Tài xế hủy chuyến xe tải");
+                    shipment.PaymentStatus = PaymentStatus.Refunded;
+                }
+
                 shipment.ShipmentStatus = ShipmentStatus.Cancelled;
                 _shipmentRepo.Update(shipment);
             }
@@ -658,6 +681,17 @@ namespace AppGroupCar.Services.Market.OfferServices
             _repo.Update(offer);
             await _repo.SaveChangesAsync();
 
+            foreach (var booking in relatedBookings)
+            {
+                if (booking.PaymentStatus == PaymentStatus.Paid)
+                {
+                    await _escrowService.ReleaseEscrowByOrderAsync(
+                        PaymentOrderType.SharedRideBooking,
+                        booking.Id,
+                        "Hoàn thành chuyến xe ghép");
+                }
+            }
+
             var versionKey = offer.ServiceType == ServiceType.Truck
                 ? SearchCacheKeys.TruckVersion
                 : SearchCacheKeys.SharedRideVersion;
@@ -685,18 +719,33 @@ namespace AppGroupCar.Services.Market.OfferServices
 
             var relatedShipments = await _shipmentRepo.GetQueryable()
                 .Include(s => s.ShipmentOffer)
-                .Where(s => s.DeleteAt == null && s.ShipmentOffer != null && s.ShipmentOffer.OfferId == offerId )
+                .Where(s => s.DeleteAt == null
+                         && s.ShipmentOffer != null
+                         && s.ShipmentOffer.OfferId == offerId
+                         && s.ShipmentStatus != ShipmentStatus.Cancelled
+                         && s.ShipmentStatus != ShipmentStatus.Return)
                 .ToListAsync();
 
             foreach (var shipment in relatedShipments)
             {
                 shipment.ShipmentStatus = ShipmentStatus.Delivered;
-                shipment.DeliveredDate = DateTime.Now;
+                shipment.DeliveredDate = DateTime.UtcNow;
                 _shipmentRepo.Update(shipment);
             }
 
             _repo.Update(offer);
             await _repo.SaveChangesAsync();
+
+            foreach (var shipment in relatedShipments)
+            {
+                if (shipment.PaymentStatus == PaymentStatus.Paid)
+                {
+                    await _escrowService.ReleaseEscrowByOrderAsync(
+                        PaymentOrderType.TruckShipment,
+                        shipment.Id,
+                        "Giao hàng thành công");
+                }
+            }
 
             var versionKey = offer.ServiceType == ServiceType.Truck
                 ? SearchCacheKeys.TruckVersion

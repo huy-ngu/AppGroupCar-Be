@@ -3,13 +3,17 @@ using AppGroupCar.DTO;
 using AppGroupCar.DTO.PagingParam;
 using AppGroupCar.DTO.RequestDTO.Bus.ShowtimeRequest;
 using AppGroupCar.DTO.ResponseDTO.Bus.RouteResponse;
+using AppGroupCar.DTO.ResponseDTO.Bus.SeatResponse;
 using AppGroupCar.DTO.ResponseDTO.Bus.ShowtimeResponse;
 using AppGroupCar.Entities.Bus;
 using AppGroupCar.Exceptions;
+using AppGroupCar.Hubs;
 using AppGroupCar.Services.Bus.BusRoute;
 using AppGroupCar.Services.Common.CacheServices;
+using AppGroupCar.Services.Wallet;
 using AutoMapper;
 using AutoMapper.QueryableExtensions;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using System.Text.Json;
 
@@ -22,18 +26,24 @@ namespace AppGroupCar.Services.Bus.ShowtimeServices
         private readonly IBusRouteService _busRouteService;
         private readonly BusShowtimeSeatCreator _seatCreator;
         private readonly ICacheService _cacheService;
+        private readonly IEscrowService _escrowService;
+        private readonly IHubContext<SeatHub> _seatHub;
 
         public BusShowtimeService(
             ApplicationDbContext context,
             IMapper mapper,
             IBusRouteService busRouteService,
-            ICacheService cacheService)
+            ICacheService cacheService,
+            IEscrowService escrowService,
+            IHubContext<SeatHub> seatHub)
         {
             _context = context;
             _mapper = mapper;
             _busRouteService = busRouteService;
             _seatCreator = new BusShowtimeSeatCreator(_context);
             _cacheService = cacheService;
+            _escrowService = escrowService;
+            _seatHub = seatHub;
         }
 
         public async Task<BusShowtimeResponse> CreateAsync(
@@ -322,15 +332,131 @@ namespace AppGroupCar.Services.Bus.ShowtimeServices
                 throw new AppException(404, "Showtime not found");
 
             var oldStatus = entity.Status;
+            var now = DateTime.UtcNow;
+
+            if (dto.Status == BusShowtimeStatus.Cancelled)
+            {
+                // Hoàn tiền 100% các đơn Paid đang giữ trong Escrow trước khi cập nhật trạng thái đơn sang Cancelled
+                await _escrowService.RefundAllBusShowtimeEscrowsOnCancelAsync(entity.Id, "Nhà xe hủy chuyến");
+
+                var activeBookings = await _context.BusBookings
+                    .Include(b => b.Seats)
+                    .Where(b => b.ShowtimeId == entity.Id
+                             && (b.Status == BusBookingStatus.Paid || b.Status == BusBookingStatus.Cash)
+                             && b.DeleteAt == null)
+                    .ToListAsync();
+
+                var seatIdsToRelease = new HashSet<Guid>();
+                var seatNumbersToBroadcast = new List<string>();
+
+                foreach (var booking in activeBookings)
+                {
+                    if (booking.Status == BusBookingStatus.Paid)
+                    {
+                        // Idempotent fallback nếu còn EscrowHold nào ở trạng thái Held
+                        await _escrowService.RefundFullByProviderCancelAsync(
+                            AppGroupCar.Entities.Wallet.PaymentOrderType.BusBooking,
+                            booking.Id,
+                            "Nhà xe hủy chuyến");
+                    }
+
+                    booking.Status = BusBookingStatus.Cancelled;
+                    booking.ExpireAt = null;
+                    booking.LastUpdateAt = now;
+
+                    foreach (var bookingSeat in booking.Seats.Where(bs => bs.DeleteAt == null))
+                    {
+                        bookingSeat.DeleteAt = now;
+                        bookingSeat.LastUpdateAt = now;
+                        seatIdsToRelease.Add(bookingSeat.SeatId);
+                        seatNumbersToBroadcast.Add(bookingSeat.SeatNumber);
+                    }
+                }
+
+                if (seatIdsToRelease.Count > 0)
+                {
+                    var dbSeats = await _context.Seats
+                        .Where(s => s.ShowtimeId == entity.Id
+                                 && seatIdsToRelease.Contains(s.SeatId)
+                                 && s.DeleteAt == null)
+                        .ToListAsync();
+
+                    foreach (var seat in dbSeats)
+                    {
+                        var oldSeatStatus = seat.Status;
+                        seat.Status = SeatStatus.Available;
+                        seat.LastUpdatedAt = now;
+                        seat.LastUpdateAt = now;
+
+                        _context.SeatStatusHistories.Add(new SeatStatusHistory
+                        {
+                            Id = Guid.NewGuid(),
+                            HistoryId = Guid.NewGuid(),
+                            SeatId = seat.SeatId,
+                            OldStatus = oldSeatStatus,
+                            NewStatus = SeatStatus.Available,
+                            Reason = "SHOWTIME_CANCELLED",
+                            ChangedBy = userId,
+                            ChangedAt = now
+                        });
+                    }
+                }
+
+                entity.Status = BusShowtimeStatus.Cancelled;
+                entity.LastUpdateAt = now;
+
+                await _context.SaveChangesAsync();
+                await AddShowtimeLogAsync(entity.Id, userId, "CHANGE_STATUS", oldStatus, entity.Status);
+                await _cacheService.IncrementVersionAsync(SearchCacheKeys.BusVersion);
+
+                if (seatNumbersToBroadcast.Count > 0)
+                {
+                    await BroadcastShowtimeSeatsAvailableSafeAsync(entity.Id, seatNumbersToBroadcast);
+                }
+
+                return await GetResponseByIdAsync(entity.Id, companyId)
+                    ?? throw new AppException(404, "Showtime not found");
+            }
+
             entity.Status = dto.Status;
-            entity.LastUpdateAt = DateTime.UtcNow;
+            entity.LastUpdateAt = now;
 
             await _context.SaveChangesAsync();
             await AddShowtimeLogAsync(entity.Id, userId, "CHANGE_STATUS", oldStatus, entity.Status);
+
+            if (dto.Status == BusShowtimeStatus.complete)
+            {
+                await _escrowService.ReleaseAllBusShowtimeEscrowsAsync(entity.Id);
+            }
+
             await _cacheService.IncrementVersionAsync(SearchCacheKeys.BusVersion);
 
             return await GetResponseByIdAsync(entity.Id, companyId)
                 ?? throw new AppException(404, "Showtime not found");
+        }
+
+        private async Task BroadcastShowtimeSeatsAvailableSafeAsync(Guid showtimeId, List<string> seatNumbers)
+        {
+            try
+            {
+                var distinctSeats = seatNumbers.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                if (distinctSeats.Count == 0)
+                    return;
+
+                var payload = new SeatStatusChangedEvent
+                {
+                    ShowtimeId = showtimeId,
+                    SeatNumbers = distinctSeats,
+                    Status = "Available",
+                    Timestamp = DateTime.UtcNow
+                };
+
+                await _seatHub.Clients.Group($"showtime-{showtimeId}").SendAsync("SeatStatusChanged", payload);
+            }
+            catch
+            {
+                // Non-critical SignalR broadcast failure should not fail financial/status transaction
+            }
         }
 
         private async Task<BusShowtimeResponse?> GetResponseByIdAsync(Guid id, Guid companyId)

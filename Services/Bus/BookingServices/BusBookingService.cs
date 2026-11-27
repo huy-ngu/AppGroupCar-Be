@@ -6,10 +6,12 @@ using AppGroupCar.DTO.ResponseDTO.Bus.SeatResponse;
 using AppGroupCar.DTO.ResponseDTO.Bus.ShowtimeResponse;
 using AppGroupCar.Entities;
 using AppGroupCar.Entities.Bus;
+using AppGroupCar.Entities.Wallet;
 using AppGroupCar.Exceptions;
 using AppGroupCar.Hubs;
 using AppGroupCar.Services.Bus.SeatHoldServices;
 using AppGroupCar.Services.Common.CacheServices;
+using AppGroupCar.Services.Wallet;
 using AutoMapper;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
@@ -24,6 +26,7 @@ namespace AppGroupCar.Services.Bus.BookingServices
         private readonly IHubContext<SeatHub> _seatHub;
         private readonly ILogger<BusBookingService> _logger;
         private readonly ISeatHoldService _seatHoldService;
+        private readonly IEscrowService _escrowService;
         private readonly ICacheService? _cacheService;
 
         public BusBookingService(
@@ -32,6 +35,7 @@ namespace AppGroupCar.Services.Bus.BookingServices
             IHubContext<SeatHub> seatHub,
             ILogger<BusBookingService> logger,
             ISeatHoldService seatHoldService,
+            IEscrowService escrowService,
             ICacheService? cacheService = null)
         {
             _context = context;
@@ -39,6 +43,7 @@ namespace AppGroupCar.Services.Bus.BookingServices
             _seatHub = seatHub;
             _logger = logger;
             _seatHoldService = seatHoldService;
+            _escrowService = escrowService;
             _cacheService = cacheService;
         }
 
@@ -390,30 +395,135 @@ namespace AppGroupCar.Services.Bus.BookingServices
             if (userId == Guid.Empty)
                 throw new AppException(401, "Invalid user");
 
-            var holdSession = await _seatHoldService.GetActiveHoldAsync(bookingId);
-
-            if (holdSession == null)
+            SeatHoldSession? holdSession = null;
+            try
             {
-                var existsInDb = await _context.BusBookings
-                    .AsNoTracking()
-                    .AnyAsync(x => x.Id == bookingId && x.DeleteAt == null);
-
-                if (existsInDb)
-                    throw new AppException(400, "Chỉ có thể hủy phiên đang giữ chỗ chưa thanh toán");
-
-                throw new AppException(404, "Phiên giữ chỗ không tồn tại hoặc đã hết hạn");
+                holdSession = await _seatHoldService.GetActiveHoldAsync(bookingId);
+            }
+            catch (AppException ex) when (ex.StatusCode == 503)
+            {
+                _logger.LogWarning(ex, "Redis unavailable while checking hold {BookingId} for cancellation; checking database.", bookingId);
             }
 
-            await EnsureOwnerOrAdminAsync(holdSession.UserId, userId, "Bạn không có quyền hủy đơn đặt vé này");
+            // Case 1: Đang giữ chỗ trên Redis -> hủy miễn phí trên Redis & bắn Available
+            if (holdSession != null)
+            {
+                await EnsureOwnerOrAdminAsync(holdSession.UserId, userId, "Bạn không có quyền hủy đơn đặt vé này");
 
-            var showtime = await LoadShowtimeWithRouteAsync(holdSession.ShowtimeId);
+                var showtime = await LoadShowtimeWithRouteAsync(holdSession.ShowtimeId);
 
-            await _seatHoldService.ReleaseHoldAsync(bookingId);
+                await _seatHoldService.ReleaseHoldAsync(bookingId);
 
-            var seatNumbers = holdSession.Seats.Select(s => s.SeatNumber).ToList();
-            await BroadcastSeatStatusAsync(holdSession.ShowtimeId, seatNumbers, "Available");
+                var seatNumbers = holdSession.Seats.Select(s => s.SeatNumber).ToList();
+                await BroadcastSeatStatusAsync(holdSession.ShowtimeId, seatNumbers, "Available");
 
-            return MapHoldSessionToResponseDto(holdSession, showtime, BusBookingStatus.Cancelled);
+                return MapHoldSessionToResponseDto(holdSession, showtime, BusBookingStatus.Cancelled);
+            }
+
+            // Case 2: Vé đã lưu trong DB (Cash hoặc Paid) -> áp dụng chính sách hoàn tiền & mở lại ghế
+            var booking = await _context.BusBookings
+                .Where(x => x.Id == bookingId && x.DeleteAt == null)
+                .Include(x => x.Seats)
+                .Include(x => x.Showtime)
+                    .ThenInclude(s => s.Route)
+                        .ThenInclude(r => r.RoutePoints)
+                            .ThenInclude(rp => rp.Location)
+                .FirstOrDefaultAsync();
+
+            if (booking == null)
+                throw new AppException(404, "Đơn đặt vé hoặc phiên giữ chỗ không tồn tại");
+
+            await EnsureOwnerOrAdminAsync(booking.UserId, userId, "Bạn không có quyền hủy đơn đặt vé này");
+
+            if (booking.Status == BusBookingStatus.Cancelled)
+                throw new AppException(400, "Đơn đặt vé này đã được hủy trước đó");
+
+            if (booking.Status != BusBookingStatus.Cash && booking.Status != BusBookingStatus.Paid)
+                throw new AppException(400, "Trạng thái đơn đặt vé không hợp lệ để hủy");
+
+            if (booking.Showtime == null)
+                throw new AppException(404, "Không tìm thấy thông tin chuyến xe");
+
+            if (booking.Showtime.Status == BusShowtimeStatus.complete)
+                throw new AppException(400, "Không thể hủy vé của chuyến xe đã hoàn thành");
+
+            var departureUtc = DateTime.SpecifyKind(
+                booking.Showtime.DepartureDate.ToDateTime(booking.Showtime.DepartureTime),
+                DateTimeKind.Utc);
+
+            var releasedSeatNumbers = new List<string>();
+
+            await ExecuteInDbTransactionAsync(async () =>
+            {
+                if (booking.Status == BusBookingStatus.Paid)
+                {
+                    await _escrowService.RefundByCustomerCancelAsync(
+                        PaymentOrderType.BusBooking,
+                        booking.Id,
+                        departureUtc,
+                        "Khách hàng hủy vé xe khách");
+                }
+                else
+                {
+                    if ((departureUtc - DateTime.UtcNow).TotalHours < 4)
+                    {
+                        throw new AppException(400, "Không thể hủy đơn trong vòng 4 giờ trước giờ khởi hành");
+                    }
+                }
+
+                var now = DateTime.UtcNow;
+                var activeBookingSeats = booking.Seats.Where(bs => bs.DeleteAt == null).ToList();
+                releasedSeatNumbers = activeBookingSeats.Select(bs => bs.SeatNumber).ToList();
+                var seatIds = activeBookingSeats.Select(bs => bs.SeatId).Distinct().ToList();
+
+                booking.Status = BusBookingStatus.Cancelled;
+                booking.ExpireAt = null;
+                booking.LastUpdateAt = now;
+
+                foreach (var bookingSeat in activeBookingSeats)
+                {
+                    bookingSeat.DeleteAt = now;
+                    bookingSeat.LastUpdateAt = now;
+                }
+
+                if (seatIds.Count > 0)
+                {
+                    var dbSeats = await _context.Seats
+                        .Where(s => s.ShowtimeId == booking.ShowtimeId && seatIds.Contains(s.SeatId) && s.DeleteAt == null)
+                        .ToListAsync();
+
+                    foreach (var seat in dbSeats)
+                    {
+                        var oldStatus = seat.Status;
+                        seat.Status = SeatStatus.Available;
+                        seat.LastUpdatedAt = now;
+                        seat.LastUpdateAt = now;
+
+                        _context.SeatStatusHistories.Add(new SeatStatusHistory
+                        {
+                            Id = Guid.NewGuid(),
+                            HistoryId = Guid.NewGuid(),
+                            SeatId = seat.SeatId,
+                            OldStatus = oldStatus,
+                            NewStatus = SeatStatus.Available,
+                            Reason = "USER_CANCELLED_REFUND",
+                            ChangedBy = userId,
+                            ChangedAt = now
+                        });
+                    }
+                }
+
+                await _context.SaveChangesAsync();
+            });
+
+            if (_cacheService != null)
+            {
+                await _cacheService.IncrementVersionAsync(SearchCacheKeys.BusVersion);
+            }
+
+            await BroadcastSeatStatusAsync(booking.ShowtimeId, releasedSeatNumbers, "Available");
+
+            return _mapper.Map<BusBookingResponseDto>(booking);
         }
 
         public async Task<BusBookingResponseDto> ConfirmPaymentAsync(Guid bookingId, Guid userId, ConfirmBusBookingPaymentRequest dto)
@@ -427,36 +537,82 @@ namespace AppGroupCar.Services.Bus.BookingServices
             if (dto == null || (dto.Status != BusBookingStatus.Paid && dto.Status != BusBookingStatus.Cash))
                 throw new AppException(400, "Invalid payment status");
 
-            var holdSession = await _seatHoldService.GetActiveHoldAsync(bookingId);
+            if (dto.Status == BusBookingStatus.Paid)
+            {
+                var hasSucceededPayment = await _context.Payments
+                    .AsNoTracking()
+                    .AnyAsync(p => p.OrderType == PaymentOrderType.BusBooking
+                                && p.BookingId == bookingId
+                                && p.Status == PaymentRecordStatus.Succeeded
+                                && p.DeleteAt == null);
+
+                if (!hasSucceededPayment)
+                {
+                    throw new AppException(
+                        400,
+                        "Vui lòng thanh toán vé online qua API /api/payments/orders (Ví hoặc VietQR)");
+                }
+
+                var alreadyConfirmed = await LoadConfirmedBookingResponseAsync(bookingId);
+                if (alreadyConfirmed != null)
+                {
+                    return alreadyConfirmed;
+                }
+
+                return await FinalizePaidHoldFromEscrowAsync(bookingId, userId);
+            }
+
+            return await FinalizeHoldToDbBookingAsync(bookingId, userId, BusBookingStatus.Cash);
+        }
+
+        public async Task<BusBookingResponseDto> FinalizePaidHoldFromEscrowAsync(Guid holdId, Guid payerUserId)
+        {
+            if (holdId == Guid.Empty)
+                throw new AppException(400, "Invalid hold id");
+
+            if (payerUserId == Guid.Empty)
+                throw new AppException(401, "Invalid payer user");
+
+            return await FinalizeHoldToDbBookingAsync(holdId, payerUserId, BusBookingStatus.Paid);
+        }
+
+        private async Task<BusBookingResponseDto> FinalizeHoldToDbBookingAsync(
+            Guid holdId,
+            Guid actorUserId,
+            BusBookingStatus targetStatus)
+        {
+            var holdSession = await _seatHoldService.GetActiveHoldAsync(holdId);
 
             if (holdSession == null)
             {
                 var existingBooking = await _context.BusBookings
                     .AsNoTracking()
-                    .FirstOrDefaultAsync(x => x.Id == bookingId && x.DeleteAt == null);
+                    .FirstOrDefaultAsync(x => x.Id == holdId && x.DeleteAt == null);
 
                 if (existingBooking != null)
+                {
+                    if (targetStatus == BusBookingStatus.Paid && existingBooking.Status == BusBookingStatus.Paid)
+                    {
+                        var loaded = await LoadConfirmedBookingResponseAsync(holdId);
+                        if (loaded != null)
+                            return loaded;
+                    }
+
                     throw new AppException(400, "Đơn đặt vé này đã được xử lý thanh toán trước đó");
+                }
 
                 throw new AppException(400, "Phiên giữ chỗ không tồn tại hoặc đã hết hạn 15 phút. Vui lòng chọn lại ghế.");
             }
 
-            await EnsureOwnerOrAdminAsync(holdSession.UserId, userId, "Bạn không có quyền xác nhận đơn đặt vé này");
+            await EnsureOwnerOrAdminAsync(holdSession.UserId, actorUserId, "Bạn không có quyền xác nhận đơn đặt vé này");
 
-            if (!await _seatHoldService.TryLockForPaymentAsync(bookingId))
+            if (!await _seatHoldService.TryLockForPaymentAsync(holdId))
                 throw new AppException(409, "Đơn giữ chỗ đang được xử lý thanh toán");
 
             try
             {
-                var strategy = _context.Database.CreateExecutionStrategy();
-                var isRelational = _context.Database.IsRelational();
-
-                await strategy.ExecuteAsync(async () =>
+                await ExecuteInDbTransactionAsync(async () =>
                 {
-                    await using var transaction = isRelational
-                        ? await _context.Database.BeginTransactionAsync()
-                        : null;
-
                     try
                     {
                         var alreadyExists = await _context.BusBookings
@@ -474,8 +630,8 @@ namespace AppGroupCar.Services.Bus.BookingServices
                             throw new AppException(404, "Some seats not found");
 
                         var notAvailable = seats
-                            .Where(s => s.Status != SeatStatus.Available)
-                            .Select(s => s.SeatNumber)
+                            .Where(x => x.Status != SeatStatus.Available)
+                            .Select(x => x.SeatNumber)
                             .ToList();
 
                         if (notAvailable.Count > 0)
@@ -491,7 +647,7 @@ namespace AppGroupCar.Services.Bus.BookingServices
                             PickupLocationId = holdSession.PickupLocationId,
                             DropoffLocationId = holdSession.DropoffLocationId,
                             TotalPrice = holdSession.TotalPrice,
-                            Status = dto.Status,
+                            Status = targetStatus,
                             ExpireAt = null,
                             CreatedAt = now,
                             LastUpdateAt = now
@@ -518,6 +674,7 @@ namespace AppGroupCar.Services.Bus.BookingServices
                         {
                             seat.Status = SeatStatus.Booked;
                             seat.LastUpdatedAt = now;
+                            seat.LastUpdateAt = now;
 
                             _context.SeatStatusHistories.Add(new SeatStatusHistory
                             {
@@ -527,39 +684,26 @@ namespace AppGroupCar.Services.Bus.BookingServices
                                 OldStatus = SeatStatus.Available,
                                 NewStatus = SeatStatus.Booked,
                                 Reason = "PAYMENT_CONFIRMED",
-                                ChangedBy = userId,
+                                ChangedBy = actorUserId,
                                 ChangedAt = now
                             });
                         }
 
                         await _context.SaveChangesAsync();
-
-                        if (transaction != null)
-                            await transaction.CommitAsync();
                     }
                     catch (DbUpdateException)
                     {
-                        if (transaction != null)
-                            await transaction.RollbackAsync();
-
                         throw new AppException(409, "Một hoặc nhiều ghế đã được người khác đặt trước. Vui lòng chọn ghế khác.");
-                    }
-                    catch
-                    {
-                        if (transaction != null)
-                            await transaction.RollbackAsync();
-
-                        throw;
                     }
                 });
 
                 try
                 {
-                    await _seatHoldService.ReleaseHoldAsync(bookingId);
+                    await _seatHoldService.ReleaseHoldAsync(holdId);
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogWarning(ex, "Failed to release Redis seat hold {HoldId} after payment confirmation commit.", bookingId);
+                    _logger.LogWarning(ex, "Failed to release Redis seat hold {HoldId} after payment confirmation.", holdId);
                 }
 
                 if (_cacheService != null)
@@ -570,32 +714,73 @@ namespace AppGroupCar.Services.Bus.BookingServices
                 var seatNumbers = holdSession.Seats.Select(s => s.SeatNumber).ToList();
                 await BroadcastSeatStatusAsync(holdSession.ShowtimeId, seatNumbers, "Booked");
 
-                var confirmed = await _context.BusBookings
-                    .AsNoTracking()
-                    .Where(x => x.Id == bookingId && x.DeleteAt == null)
-                    .Include(x => x.Seats)
-                    .Include(x => x.Showtime)
-                        .ThenInclude(s => s.Route)
-                            .ThenInclude(r => r.RoutePoints)
-                                .ThenInclude(rp => rp.Location)
-                    .FirstOrDefaultAsync();
+                var confirmedDto = await LoadConfirmedBookingResponseAsync(holdId);
+                if (confirmedDto != null)
+                    return confirmedDto;
 
-                if (confirmed == null)
-                    throw new AppException(500, "Confirmed booking could not be loaded");
-
-                return _mapper.Map<BusBookingResponseDto>(confirmed);
+                var showtime = await LoadShowtimeWithRouteAsync(holdSession.ShowtimeId);
+                return MapHoldSessionToResponseDto(holdSession, showtime, targetStatus);
             }
             finally
             {
                 try
                 {
-                    await _seatHoldService.UnlockPaymentAsync(bookingId);
+                    await _seatHoldService.UnlockPaymentAsync(holdId);
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogWarning(ex, "Failed to unlock payment lock for hold {HoldId}.", bookingId);
+                    _logger.LogWarning(ex, "Failed to unlock payment lock for hold {HoldId}.", holdId);
                 }
             }
+        }
+
+        private async Task<BusBookingResponseDto?> LoadConfirmedBookingResponseAsync(Guid bookingId)
+        {
+            var confirmed = await _context.BusBookings
+                .AsNoTracking()
+                .Where(x => x.Id == bookingId && x.DeleteAt == null)
+                .Include(x => x.Seats)
+                .Include(x => x.Showtime)
+                    .ThenInclude(s => s.Route)
+                        .ThenInclude(r => r.RoutePoints)
+                            .ThenInclude(rp => rp.Location)
+                .FirstOrDefaultAsync();
+
+            return confirmed == null ? null : _mapper.Map<BusBookingResponseDto>(confirmed);
+        }
+
+        private async Task ExecuteInDbTransactionAsync(Func<Task> action)
+        {
+            if (_context.Database.CurrentTransaction != null)
+            {
+                await action();
+                return;
+            }
+
+            var strategy = _context.Database.CreateExecutionStrategy();
+            var isRelational = _context.Database.IsRelational();
+
+            await strategy.ExecuteAsync(async () =>
+            {
+                await using var transaction = isRelational
+                    ? await _context.Database.BeginTransactionAsync()
+                    : null;
+
+                try
+                {
+                    await action();
+
+                    if (transaction != null)
+                        await transaction.CommitAsync();
+                }
+                catch
+                {
+                    if (transaction != null)
+                        await transaction.RollbackAsync();
+
+                    throw;
+                }
+            });
         }
 
         private async Task EnsureOwnerOrAdminAsync(Guid ownerUserId, Guid currentUserId, string forbiddenMessage)

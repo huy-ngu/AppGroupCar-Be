@@ -16,6 +16,10 @@ namespace AppGroupCar.Entities.Wallet
 
         [Required]
         [MaxLength(32)]
+        public string BankCode { get; set; } = string.Empty;
+
+        [Required]
+        [MaxLength(32)]
         public string BankAcc { get; set; } = string.Empty;
 
         [Required]
@@ -31,6 +35,16 @@ namespace AppGroupCar.Entities.Wallet
 
         [MaxLength(500)]
         public string? Note { get; set; }
+
+        public Guid? ProcessedBy { get; set; }
+
+        public DateTime? ProcessedAt { get; set; }
+
+        [MaxLength(128)]
+        public string? TransferReference { get; set; }
+
+        [MaxLength(500)]
+        public string? RejectReason { get; set; }
 
         [ForeignKey(nameof(WalletId))]
         public Wallet Wallet { get; set; } = null!;

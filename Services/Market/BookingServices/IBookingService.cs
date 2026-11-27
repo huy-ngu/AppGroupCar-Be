@@ -19,5 +19,6 @@ namespace AppGroupCar.Services.Market.BookingServices
         Task CancelAsync(Guid customerId, Guid bookingId);
         Task AcceptBookingAsync(Guid driverId, Guid bookingId);
         Task RejectBookingAsync(Guid driverId, Guid bookingId);
+        Task CompleteBookingAsync(Guid driverId, Guid bookingId);
     }
 }

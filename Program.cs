@@ -55,6 +55,7 @@ using AppGroupCar.Services.RouteRules;
 using AppGroupCar.Services.Statistics.AdminSystemStatistics;
 using AppGroupCar.Services.Statistics.AdminCompanyStatistics;
 using AppGroupCar.Services.Common.CacheServices;
+using AppGroupCar.Services.Wallet;
 using StackExchange.Redis;
 
 namespace AppGroupCar
@@ -265,6 +266,11 @@ namespace AppGroupCar
                 builder.Services.AddScoped<IRouteRulePolicy, RouteRulePolicy>();
                 builder.Services.AddScoped<IRouteValidationService, RouteValidationService>();
                 builder.Services.Configure<RouteRuleSettings>(builder.Configuration.GetSection("RouteRules"));
+                builder.Services.Configure<PaymentSettings>(builder.Configuration.GetSection("PaymentSettings"));
+                builder.Services.AddScoped<IWalletService, WalletService>();
+                builder.Services.AddScoped<IEscrowService, EscrowService>();
+                builder.Services.AddScoped<IWithdrawService, WithdrawService>();
+                builder.Services.AddScoped<IPaymentOrchestratorService, PaymentOrchestratorService>();
                 builder.Services.AddScoped<IAdminSystemStatisticService, AdminSystemStatisticService>();
                 builder.Services.AddScoped<IAdminCompanyStatisticService, AdminCompanyStatisticService>();
 
@@ -388,6 +394,7 @@ namespace AppGroupCar
 
                 app.MapControllers();
                 app.MapHub<SeatHub>("/hubs/seat");
+                app.MapHub<PaymentHub>("/hubs/payment");
 
                 app.Run();
 

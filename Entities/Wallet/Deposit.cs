@@ -29,8 +29,24 @@ namespace AppGroupCar.Entities.Wallet
 
         public DateTime? ExpiredAt { get; set; }
 
+        [Required]
+        public DepositPurpose Purpose { get; set; } = DepositPurpose.WalletTopUp;
+
+        public Guid? PaymentId { get; set; }
+
+        [Column(TypeName = "decimal(18,2)")]
+        public decimal? ActualReceivedAmount { get; set; }
+
+        public DateTime? PaidAt { get; set; }
+
         [ForeignKey(nameof(WalletId))]
         public Wallet Wallet { get; set; } = null!;
+    }
+
+    public enum DepositPurpose
+    {
+        WalletTopUp = 1,
+        OrderPayment = 2
     }
 
     public enum DepositProvider
