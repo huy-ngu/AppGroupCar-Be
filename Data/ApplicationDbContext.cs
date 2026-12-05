@@ -32,6 +32,7 @@ namespace AppGroupCar.Data
         public DbSet<BusBookingSeat> BusBookingSeats { get; set; }
         public DbSet<BusRoute> BusRoutes { get; set; }
         public DbSet<BusRoutePoint> BusRoutePoints { get; set; }
+        public DbSet<BusScheduleTemplate> BusScheduleTemplates { get; set; }
         public DbSet<BusShowtime> BusShowtimes { get; set; }
         public DbSet<Company> Companies { get; set; }
         public DbSet<CompanyDriver> CompanyDrivers { get; set; }
@@ -90,6 +91,7 @@ namespace AppGroupCar.Data
             builder.Entity<BusBookingSeat>(b => b.ToTable("BusBookingSeats"));
             builder.Entity<BusRoute>(b => b.ToTable("BusRoutes"));
             builder.Entity<BusRoutePoint>(b => b.ToTable("BusRoutePoints"));
+            builder.Entity<BusScheduleTemplate>(b => b.ToTable("BusScheduleTemplates"));
             builder.Entity<BusShowtime>(b => b.ToTable("BusShowtimes"));
             builder.Entity<Company>(b => b.ToTable("Companies"));
             builder.Entity<CompanyDriver>(b => b.ToTable("CompanyDrivers"));
@@ -538,9 +540,74 @@ namespace AppGroupCar.Data
 
             });
 
+            // BusScheduleTemplate
+            builder.Entity<BusScheduleTemplate>(b =>
+            {
+                b.Property(x => x.Name)
+                    .IsRequired()
+                    .HasMaxLength(200);
+
+                b.Property(x => x.Price)
+                    .HasColumnType("decimal(18,2)");
+
+                b.Property(x => x.DepartureTime)
+                    .HasColumnType("time");
+
+                b.Property(x => x.EffectiveFrom)
+                    .HasColumnType("date");
+
+                b.Property(x => x.EffectiveTo)
+                    .HasColumnType("date");
+
+                b.Property(x => x.LastGeneratedThroughDate)
+                    .HasColumnType("date");
+
+                b.Property(x => x.AdvanceBookingDays)
+                    .HasDefaultValue(14);
+
+                b.Property(x => x.IsActive)
+                    .HasDefaultValue(true);
+
+                b.HasCheckConstraint("CK_BusScheduleTemplate_Price_Positive", "[Price] > 0");
+                b.HasCheckConstraint("CK_BusScheduleTemplate_DaysOfWeekMask_Range", "[DaysOfWeekMask] >= 1 AND [DaysOfWeekMask] <= 127");
+                b.HasCheckConstraint("CK_BusScheduleTemplate_AdvanceBookingDays_Range", "[AdvanceBookingDays] >= 1 AND [AdvanceBookingDays] <= 60");
+
+                b.HasIndex(x => new { x.CompanyId, x.IsActive });
+                b.HasIndex(x => x.IsActive);
+
+                b.HasOne(x => x.Company)
+                    .WithMany()
+                    .HasForeignKey(x => x.CompanyId)
+                    .OnDelete(DeleteBehavior.Restrict);
+
+                b.HasOne(x => x.Route)
+                    .WithMany()
+                    .HasForeignKey(x => x.RouteId)
+                    .OnDelete(DeleteBehavior.Restrict);
+
+                b.HasOne(x => x.CompanyVehicle)
+                    .WithMany()
+                    .HasForeignKey(x => x.CompanyVehicleId)
+                    .HasPrincipalKey(x => x.CompanyVehicleId)
+                    .OnDelete(DeleteBehavior.Restrict);
+
+                b.HasOne(x => x.CompanyDriver)
+                    .WithMany()
+                    .HasForeignKey(x => x.CompanyDriverId)
+                    .OnDelete(DeleteBehavior.NoAction);
+
+                b.HasQueryFilter(x => x.DeleteAt == null);
+            });
+
             // BusShowtime
             builder.Entity<BusShowtime>(b =>
             {
+                b.HasIndex(x => new { x.CompanyVehicleId, x.DepartureDate, x.DepartureTime })
+                    .IsUnique()
+                    .HasFilter("[DeleteAt] IS NULL");
+
+                b.HasIndex(x => x.ScheduleTemplateId);
+
                 b.HasOne(x => x.Company)
                     .WithMany()
                     .HasForeignKey(x => x.CompanyId)
@@ -556,11 +623,18 @@ namespace AppGroupCar.Data
                     .WithMany(r => r.Showtimes)
                     .HasForeignKey(x => x.RouteId)
                     .OnDelete(DeleteBehavior.Cascade);
-                b.HasOne(x => x.CompanyDriver)
-                .WithMany()
-                .HasForeignKey(x => x.CompanyDriverId)
 
-                .OnDelete(DeleteBehavior.NoAction); // Đổi từ Restrict sang NoAction cho chuẩn ý SQL Server
+                b.HasOne(x => x.CompanyDriver)
+                    .WithMany()
+                    .HasForeignKey(x => x.CompanyDriverId)
+                    .OnDelete(DeleteBehavior.NoAction); // Đổi từ Restrict sang NoAction cho chuẩn ý SQL Server
+
+                b.HasOne(x => x.ScheduleTemplate)
+                    .WithMany(t => t.GeneratedShowtimes)
+                    .HasForeignKey(x => x.ScheduleTemplateId)
+                    .IsRequired(false)
+                    .OnDelete(DeleteBehavior.Restrict);
+
                 b.HasQueryFilter(b => b.DeleteAt == null);
 
             });

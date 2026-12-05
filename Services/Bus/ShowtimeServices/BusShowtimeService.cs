@@ -137,6 +137,7 @@ namespace AppGroupCar.Services.Bus.ShowtimeServices
                     PlateNumber = x.CompanyVehicle.PlateNumber,
                     CompanyDriverId = x.CompanyDriverId,
                     DriverName = x.CompanyDriver.User.FullName,
+                    ScheduleTemplateId = x.ScheduleTemplateId,
                     DepartureDate = x.DepartureDate,
                     DepartureTime = x.DepartureTime,
                     Price = x.Price,

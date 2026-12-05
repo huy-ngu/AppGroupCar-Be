@@ -28,6 +28,7 @@ using AppGroupCar.Services.Bus.SeatLayoutServices;
 using AppGroupCar.Services.Bus.SeatStatusHistoryServices;
 using AppGroupCar.Services.Bus.ShowtimeSeatServices;
 using AppGroupCar.Services.Bus.ShowtimeServices;
+using AppGroupCar.Services.Bus.ScheduleTemplateServices;
 using AppGroupCar.Services.Bus.UserCompanyServices;
 using AppGroupCar.Services.Market.MarketDriverServices;
 using AppGroupCar.Services.Market.RideRequestServices;
@@ -37,7 +38,7 @@ using AppGroupCar.Services.Market.VehicleServices;
 using AppGroupCar.Services.Mytoys.LocationServices;
 using AppGroupCar.Services.Mytoys.Photo;
 using Hangfire;
-using Hangfire.MemoryStorage;
+using Hangfire.SqlServer;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
@@ -246,6 +247,7 @@ namespace AppGroupCar
                 builder.Services.AddScoped<ICompanyDriverService, CompanyDriverService>();
                 builder.Services.AddScoped<ISeatLayoutService, SeatLayoutService>();
                 builder.Services.AddScoped<IBusShowtimeService, BusShowtimeService>();
+                builder.Services.AddScoped<IBusScheduleTemplateService, BusScheduleTemplateService>();
                 builder.Services.AddScoped<IShowtimeSeatService, ShowtimeSeatService>();
                 builder.Services.AddScoped<IBusBookingService, BusBookingService>();
                 builder.Services.AddScoped<ISeatStatusHistoryService, SeatStatusHistoryService>();
@@ -291,12 +293,20 @@ namespace AppGroupCar
                 builder.Services.AddAutoMapper(cfg => { }, typeof(BusBookingMapping).Assembly);
                 builder.Services.AddAutoMapper(cfg => { }, typeof(SeatStatusHistoryMapping).Assembly);
 
-                //Cấu hình Hangfire
+                // Cấu hình Hangfire lưu trữ bền vững trên SQL Server
                 builder.Services.AddHangfire(config => config
                     .SetDataCompatibilityLevel(CompatibilityLevel.Version_180)
                     .UseSimpleAssemblyNameTypeSerializer()
                     .UseRecommendedSerializerSettings()
-                    .UseMemoryStorage()); // Sử dụng RAM để lưu Job (Chỉ dùng cho lúc đang code!)
+                    .UseSqlServerStorage(connectionString, new SqlServerStorageOptions
+                    {
+                        CommandBatchMaxTimeout = TimeSpan.FromMinutes(5),
+                        SlidingInvisibilityTimeout = TimeSpan.FromMinutes(5),
+                        QueuePollInterval = TimeSpan.FromSeconds(15),
+                        UseRecommendedIsolationLevel = true,
+                        DisableGlobalLocks = true,
+                        PrepareSchemaIfNecessary = true
+                    }));
 
                 //Thêm Hangfire Server (Worker chạy ngầm)
                 builder.Services.AddHangfireServer();
@@ -334,6 +344,15 @@ namespace AppGroupCar
                     {
                         var recurringJobManager = services.GetRequiredService<IRecurringJobManager>();
                         recurringJobManager.RemoveIfExists("release-expired-bus-bookings");
+
+                        var vnTimeZone = TimeZoneInfo.FindSystemTimeZoneById(
+                            OperatingSystem.IsWindows() ? "SE Asia Standard Time" : "Asia/Ho_Chi_Minh");
+
+                        recurringJobManager.AddOrUpdate<IBusScheduleTemplateService>(
+                            "generate-recurring-bus-showtimes",
+                            service => service.GenerateAllActiveTemplatesAsync(),
+                            "5 0 * * *",
+                            new RecurringJobOptions { TimeZone = vnTimeZone });
 
                         var dbContext = services.GetRequiredService<ApplicationDbContext>();
                         var nowUtc = DateTime.UtcNow;
@@ -399,7 +418,7 @@ namespace AppGroupCar
                 app.Run();
 
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex.GetType().Name != "HostAbortedException")
             {
                 // Bắt mọi lỗi xảy ra làm sập app lúc mới chạy
                 Log.Fatal(ex, "Ứng dụng chết ngắc ngay lúc khởi động!");

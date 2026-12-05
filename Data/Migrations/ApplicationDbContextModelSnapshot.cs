@@ -281,6 +281,97 @@ namespace AppGroupCar.Migrations
                     b.ToTable("BusRoutePoints", (string)null);
                 });
 
+            modelBuilder.Entity("AppGroupCar.Entities.Bus.BusScheduleTemplate", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("AdvanceBookingDays")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("int")
+                        .HasDefaultValue(14);
+
+                    b.Property<Guid>("CompanyDriverId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("CompanyId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<Guid>("CompanyVehicleId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<DateTime>("CreatedAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<Guid>("CreatedBy")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.Property<int>("DaysOfWeekMask")
+                        .HasColumnType("int");
+
+                    b.Property<DateTime?>("DeleteAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<TimeOnly>("DepartureTime")
+                        .HasColumnType("time");
+
+                    b.Property<DateOnly>("EffectiveFrom")
+                        .HasColumnType("date");
+
+                    b.Property<DateOnly?>("EffectiveTo")
+                        .HasColumnType("date");
+
+                    b.Property<string>("ExcludedDatesJson")
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<bool>("IsActive")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("bit")
+                        .HasDefaultValue(true);
+
+                    b.Property<DateTime?>("LastGeneratedAtUtc")
+                        .HasColumnType("datetime2");
+
+                    b.Property<DateOnly?>("LastGeneratedThroughDate")
+                        .HasColumnType("date");
+
+                    b.Property<DateTime?>("LastUpdateAt")
+                        .HasColumnType("datetime2");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(200)
+                        .HasColumnType("nvarchar(200)");
+
+                    b.Property<decimal>("Price")
+                        .HasColumnType("decimal(18,2)");
+
+                    b.Property<Guid>("RouteId")
+                        .HasColumnType("uniqueidentifier");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("CompanyDriverId");
+
+                    b.HasIndex("CompanyVehicleId");
+
+                    b.HasIndex("IsActive");
+
+                    b.HasIndex("RouteId");
+
+                    b.HasIndex("CompanyId", "IsActive");
+
+                    b.ToTable("BusScheduleTemplates", null, t =>
+                        {
+                            t.HasCheckConstraint("CK_BusScheduleTemplate_AdvanceBookingDays_Range", "[AdvanceBookingDays] >= 1 AND [AdvanceBookingDays] <= 60");
+
+                            t.HasCheckConstraint("CK_BusScheduleTemplate_DaysOfWeekMask_Range", "[DaysOfWeekMask] >= 1 AND [DaysOfWeekMask] <= 127");
+
+                            t.HasCheckConstraint("CK_BusScheduleTemplate_Price_Positive", "[Price] > 0");
+                        });
+                });
+
             modelBuilder.Entity("AppGroupCar.Entities.Bus.BusShowtime", b =>
                 {
                     b.Property<Guid>("Id")
@@ -320,6 +411,9 @@ namespace AppGroupCar.Migrations
                     b.Property<Guid>("RouteId")
                         .HasColumnType("uniqueidentifier");
 
+                    b.Property<Guid?>("ScheduleTemplateId")
+                        .HasColumnType("uniqueidentifier");
+
                     b.Property<int>("Status")
                         .HasColumnType("int");
 
@@ -331,8 +425,11 @@ namespace AppGroupCar.Migrations
 
                     b.HasIndex("RouteId");
 
+                    b.HasIndex("ScheduleTemplateId");
+
                     b.HasIndex("CompanyVehicleId", "DepartureDate", "DepartureTime")
-                        .IsUnique();
+                        .IsUnique()
+                        .HasFilter("[DeleteAt] IS NULL");
 
                     b.ToTable("BusShowtimes", (string)null);
                 });
@@ -2129,6 +2226,41 @@ namespace AppGroupCar.Migrations
                     b.Navigation("Route");
                 });
 
+            modelBuilder.Entity("AppGroupCar.Entities.Bus.BusScheduleTemplate", b =>
+                {
+                    b.HasOne("AppGroupCar.Entities.Bus.CompanyDriver", "CompanyDriver")
+                        .WithMany()
+                        .HasForeignKey("CompanyDriverId")
+                        .OnDelete(DeleteBehavior.NoAction)
+                        .IsRequired();
+
+                    b.HasOne("AppGroupCar.Entities.Bus.Company", "Company")
+                        .WithMany()
+                        .HasForeignKey("CompanyId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("AppGroupCar.Entities.Bus.CompanyVehicle", "CompanyVehicle")
+                        .WithMany()
+                        .HasForeignKey("CompanyVehicleId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.HasOne("AppGroupCar.Entities.Bus.BusRoute", "Route")
+                        .WithMany()
+                        .HasForeignKey("RouteId")
+                        .OnDelete(DeleteBehavior.Restrict)
+                        .IsRequired();
+
+                    b.Navigation("Company");
+
+                    b.Navigation("CompanyDriver");
+
+                    b.Navigation("CompanyVehicle");
+
+                    b.Navigation("Route");
+                });
+
             modelBuilder.Entity("AppGroupCar.Entities.Bus.BusShowtime", b =>
                 {
                     b.HasOne("AppGroupCar.Entities.Bus.CompanyDriver", "CompanyDriver")
@@ -2155,6 +2287,11 @@ namespace AppGroupCar.Migrations
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
 
+                    b.HasOne("AppGroupCar.Entities.Bus.BusScheduleTemplate", "ScheduleTemplate")
+                        .WithMany("GeneratedShowtimes")
+                        .HasForeignKey("ScheduleTemplateId")
+                        .OnDelete(DeleteBehavior.Restrict);
+
                     b.Navigation("Company");
 
                     b.Navigation("CompanyDriver");
@@ -2162,6 +2299,8 @@ namespace AppGroupCar.Migrations
                     b.Navigation("CompanyVehicle");
 
                     b.Navigation("Route");
+
+                    b.Navigation("ScheduleTemplate");
                 });
 
             modelBuilder.Entity("AppGroupCar.Entities.Bus.CompanyDriver", b =>
@@ -2691,6 +2830,11 @@ namespace AppGroupCar.Migrations
                     b.Navigation("RoutePoints");
 
                     b.Navigation("Showtimes");
+                });
+
+            modelBuilder.Entity("AppGroupCar.Entities.Bus.BusScheduleTemplate", b =>
+                {
+                    b.Navigation("GeneratedShowtimes");
                 });
 
             modelBuilder.Entity("AppGroupCar.Entities.Bus.BusShowtime", b =>

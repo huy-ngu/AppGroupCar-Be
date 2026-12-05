@@ -11,6 +11,7 @@ namespace AppGroupCar.DTO.ResponseDTO.Bus.ShowtimeResponse
         public Guid RouteId { get; set; }
         public Guid CompanyDriverId { get; set; }
         public string DriverName { get; set; } = null!;
+        public Guid? ScheduleTemplateId { get; set; }
         public DateOnly DepartureDate { get; set; }
         public TimeOnly DepartureTime { get; set; }
         public decimal Price { get; set; }

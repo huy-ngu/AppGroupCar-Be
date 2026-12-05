@@ -1,4 +1,4 @@
-﻿using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore;
 using System.ComponentModel.DataAnnotations.Schema;
 using System.ComponentModel.DataAnnotations;
 using AppGroupCar.Entities.Base;
@@ -7,7 +7,6 @@ using AppGroupCar.Entities.Market;
 namespace AppGroupCar.Entities.Bus
 {
     [Table("BusShowtimes")]
-    [Index(nameof(CompanyVehicleId), nameof(DepartureDate), nameof(DepartureTime), IsUnique = true)]
     public class BusShowtime : BaseEntity
     {
         // FK
@@ -22,6 +21,8 @@ namespace AppGroupCar.Entities.Bus
 
         [Required]
         public Guid CompanyDriverId { get; set; }
+
+        public Guid? ScheduleTemplateId { get; set; }
 
         // Thời gian
         [Required]
@@ -60,6 +61,9 @@ namespace AppGroupCar.Entities.Bus
 
         [ForeignKey(nameof(CompanyDriverId))]
         public CompanyDriver CompanyDriver { get; set; } = null!;
+
+        [ForeignKey(nameof(ScheduleTemplateId))]
+        public BusScheduleTemplate? ScheduleTemplate { get; set; }
 
         public ICollection<ShowtimeLog> Logs { get; set; } = new List<ShowtimeLog>();
 
